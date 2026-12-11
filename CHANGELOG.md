@@ -6,6 +6,49 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.15.0 (2026-12-11)
+
+### Bug Fixes
+
+- **grader**: Address review findings on Responses transport
+  ([`b4bf531`](https://github.com/tardigrde/agent-skill-eval/commit/b4bf5314aa1901f99aae53642a8c12c7aa40f75a))
+
+One shared resolve_grader_api used by CLI settings, LLMGrader, EvalRunner, and HarborRunOptions so
+  recorded api always matches the grader that ran; --grader-model gets a None sentinel so an
+  explicit value always wins over RESPONSES_API_* env ('' still disables); keys are paired to the
+  endpoint family so a responses key is never sent to the OpenRouter default or vice versa;
+  OpenWebUI conflicts only on explicit responses choices, not ambient env. Harden the adapter:
+  staged BadRequest fallback without text/temperature, empty/incomplete/malformed replies count as
+  missing so the existing retry runs, robust JSON extraction (fences, prose, dict-shaped parts), and
+  case/query-insensitive base URL suffix handling. Harbor resolves in __post_init__ and builds its
+  grader before jobs start; grade reuses the artifact's recorded shape and rerun-failed pins
+  chat-completions for pre-field manifests. Tests and README updated to match.
+
+### Features
+
+- **grader**: Support both Chat Completions and Responses APIs
+  ([`ccf576f`](https://github.com/tardigrde/agent-skill-eval/commit/ccf576f969c1c4d9e9ba6f32d99ae076a6708d33))
+
+Add --grader-api (chat-completions|responses) to run, run-all, grade, and doctor. Transport is
+  inferred from the base URL suffix, then from RESPONSES_API_* env vars (AGENTIC_CHAT_* as
+  fallback); explicit flags always win and the endpoint suffix is stripped before the API call.
+  Responses mode sends instructions/input/max_output_tokens at temperature 0 and parses output_text,
+  sharing the existing JSON parser, retry, and skip-on-error logic. The effective API is recorded in
+  evals_meta.json and the run-all manifest (rerun-failed re-emits it), and Harbor passes it through
+  to its grader. Default behavior is unchanged: bare base URLs still use Chat Completions.
+
+Refs #29
+
+### Testing
+
+- **grader**: Use fake agent in doctor CLI test for CI
+  ([`b61e924`](https://github.com/tardigrde/agent-skill-eval/commit/b61e924784e2576a9cf72851a37b134626ddddb6))
+
+Doctor exits 1 when no agent CLI is installed (CI), which made the responses-backend assertion
+  depend on a local opencode install. The fake harness needs no external CLI, so the exit code
+  reflects the grader check only.
+
+
 ## v0.14.0 (2026-11-16)
 
 ### Features
