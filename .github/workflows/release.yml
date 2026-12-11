@@ -41,8 +41,27 @@ jobs:
         uv run --with 'python-semantic-release>=9,<10' semantic-release version
         uv run --with 'python-semantic-release>=9,<10' semantic-release publish
 
+    # Only publish when semantic-release actually cut a new version in this
+    # run. Without this gate, every push to main (docs-only pushes included)
+    # re-uploads the current version and fails on PyPI with
+    # "File already exists" (or earlier, during attestation generation).
+    - name: Detect release
+      id: release-detection
+      run: |
+        before=$(git show "${{ github.sha }}:pyproject.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)
+        after=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n 1)
+        if [ "$before" != "$after" ] || [ "$(git rev-parse HEAD)" != "${{ github.sha }}" ]; then
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "New version $after will be published."
+        else
+          echo "released=false" >> "$GITHUB_OUTPUT"
+          echo "No new version this push (still $after); skipping PyPI publish."
+        fi
+
     - name: Build package
+      if: steps.release-detection.outputs.released == 'true'
       run: uv build
 
     - name: Publish to PyPI
+      if: steps.release-detection.outputs.released == 'true'
       uses: pypa/gh-action-pypi-publish@release/v1
