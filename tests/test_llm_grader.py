@@ -874,7 +874,7 @@ class TestGraderCliAndManifest:
     def test_doctor_reports_responses_backend(self):
         result = CliRunner().invoke(
             app,
-            ["doctor", "--grader-api", "responses"],
+            ["doctor", "--agent", "fake", "--grader-api", "responses"],
             env={
                 "RESPONSES_API_BASE_URL": "https://api.meta.ai/v1/responses",
                 "RESPONSES_API_MODEL": "muse-ember-1.1",
