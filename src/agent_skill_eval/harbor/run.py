@@ -15,6 +15,7 @@ from typing import Optional
 import yaml
 
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
+from agent_skill_eval.graders import resolve_grader_api
 from agent_skill_eval.harbor import require_harbor
 from agent_skill_eval.harbor.export import export_suite
 from agent_skill_eval.harbor.importer import import_job
@@ -57,7 +58,6 @@ class HarborRunOptions:
     grader_base_url: Optional[str] = None
     grader_key_file: Optional[Path] = None
     grader_allowed_models: Optional[tuple[str, ...]] = None
-    grader_api: Optional[str] = None
     eval_ids: list[str] = field(default_factory=list)
     side_effect_levels: list[str] = field(default_factory=list)
     base_image: str = "python:3.12-slim"
@@ -78,6 +78,13 @@ class HarborRunOptions:
     # Remote checks (pushed, pr-created, remote side-effect rules) run on the
     # host against this repo, before and after the Harbor jobs.
     source_repo: Optional[str] = None
+    grader_api: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # Resolve once so recorded metadata, the credential gate, and the
+        # grader that runs all agree on the effective API shape. An invalid
+        # shape also fails here, before any Harbor job starts.
+        self.grader_base_url, self.grader_api = resolve_grader_api(self.grader_api, self.grader_base_url)
 
 
 def _slug(value: str) -> str:
@@ -228,6 +235,10 @@ def run_harbor(options: HarborRunOptions) -> Path:
     }
     (iteration_dir / "evals_meta.json").write_text(json.dumps(evals_meta, indent=2), encoding="utf-8")
 
+    # Build the grader before any Harbor job runs: an invalid grader config
+    # must fail fast here, not after every job has finished.
+    grader = _make_grader(options)
+
     budget = options.budget if options.budget and options.budget.enabled else None
     hook_env = {
         "ASE_SKILL_NAME": skill_name,
@@ -296,7 +307,6 @@ def run_harbor(options: HarborRunOptions) -> Path:
     if remote_pre is not None and options.source_repo:
         remote_pair = (remote_pre, snapshot_remote(options.source_repo))
     results: dict[str, dict] = {}
-    grader = _make_grader(options)
     for job_dir in job_dirs:
         results.update(
             import_job(
@@ -393,7 +403,7 @@ def _make_grader(options: HarborRunOptions):
         return None
     from agent_skill_eval.graders import LLMGrader
 
-    if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api):
+    if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api, options.grader_base_url):
         return None
     return LLMGrader(
         model=options.grader_model,

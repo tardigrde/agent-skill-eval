@@ -21,9 +21,9 @@ from agent_skill_eval.fixtures import build_fixture_file_map
 from agent_skill_eval.git_state import capture_git_state, github_repo_slug, repo_project_path, repo_provider
 from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
-    GRADER_API_CHAT_COMPLETIONS,
     LLMGrader,
     grade_assertions,
+    resolve_grader_api,
     summarize_assertion_results,
 )
 from agent_skill_eval.harnesses import HARNESSES, detect_skill_invocation, get_cli_version, get_harness
@@ -65,7 +65,6 @@ class EvalRunner:
         grader_base_url: Optional[str] = None,
         grader_key_file: Optional[Path] = None,
         grader_allowed_models: Optional[tuple[str, ...]] = None,
-        grader_api: Optional[str] = None,
         agent_models: Optional[dict[AgentType, str]] = None,
         source_repo: Optional[str] = None,
         harness_base_url: Optional[str] = None,
@@ -80,6 +79,7 @@ class EvalRunner:
         post_grade_commands: Optional[list[str]] = None,
         post_run_commands: Optional[list[str]] = None,
         reasoning_effort: Optional[str] = None,
+        grader_api: Optional[str] = None,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -91,7 +91,8 @@ class EvalRunner:
         self.grader_base_url = grader_base_url
         self.grader_key_file = grader_key_file
         self.grader_allowed_models = grader_allowed_models
-        self.grader_api = grader_api or GRADER_API_CHAT_COMPLETIONS
+        # Resolve once so the recorded shape is the shape that actually runs.
+        self.grader_base_url, self.grader_api = resolve_grader_api(grader_api, grader_base_url)
         self.agent_models = agent_models or {}
         self.source_repo = source_repo
         self.harness_base_url = harness_base_url
@@ -120,10 +121,10 @@ class EvalRunner:
         self.llm_grader = (
             LLMGrader(
                 model=grader_model,
-                base_url=grader_base_url,
+                base_url=self.grader_base_url,
                 api_key_file=grader_key_file,
                 allowed_models=grader_allowed_models,
-                api=grader_api,
+                api=self.grader_api,
             )
             if grader_model
             else None

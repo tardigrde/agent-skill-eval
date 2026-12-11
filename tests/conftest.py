@@ -23,6 +23,7 @@ def _clean_grader_responses_env(monkeypatch):
     # A developer .env (loaded by the CLI at import) must not leak grader
     # transport selection into tests that assert default grader settings.
     for name in (
+        "OPENAI_BASE_URL",
         "RESPONSES_API_BASE_URL",
         "RESPONSES_API_MODEL",
         "RESPONSES_API_API_KEY",
