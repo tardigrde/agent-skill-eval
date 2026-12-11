@@ -69,6 +69,9 @@ def test_html_report_is_interactive_and_escapes_evidence(tmp_path):
     assert 'data-failed="false"' in out
     assert "querySelectorAll('.run')" in out
     assert "querySelectorAll('.eval-group')" in out
+    assert "@media print" in out
+    assert "prefers-color-scheme" in out
+    assert 'class="status-warn"' in out  # 50% benchmark rows are color-coded
     assert "getElementById('failures-only')" in out
     # Benchmark row anchors point at real run sections.
     hrefs = re.findall(r'href="#(run-[^"]+)"', out)
@@ -148,6 +151,7 @@ def test_run_all_html_is_interactive_and_escapes(tmp_path, capsys):
         assert f'id="{href}"' in out
     assert "&lt;script&gt;alert(3)" in out
     assert "<script>alert(3)" not in out
+    assert 'class="status-failed"' in out  # failed suite status is color-coded
 
 
 def _stats():

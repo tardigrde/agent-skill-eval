@@ -2084,18 +2084,49 @@ def _html(value) -> str:
 
 
 _HTML_CSS = (
-    "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
-    "table{border-collapse:collapse;margin:1rem 0;width:100%}"
-    "th,td{border:1px solid #949494;padding:.45rem;text-align:left;vertical-align:top}"
-    "th{background:#f6f8fa}code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
+    ":root{color-scheme:light dark}"
+    "body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:0 auto;max-width:76rem;"
+    "padding:2rem clamp(1rem,4vw,3rem);line-height:1.55;color:#1f2328;background:#ffffff}"
+    "h1{font-size:1.9rem;line-height:1.2;margin:0 0 1rem}"
+    "h2{font-size:1.45rem;margin:2rem 0 .8rem;padding-bottom:.3rem;border-bottom:2px solid #d0d7de}"
+    "h3{font-size:1.1rem;margin:1.4rem 0 .5rem}"
+    "table{border-collapse:collapse;margin:1rem 0 1.5rem;width:100%;font-size:.95rem}"
+    "th,td{border:1px solid #949494;padding:.5rem .7rem;text-align:left;vertical-align:top}"
+    "th{background:#eef2f7;font-weight:600}"
+    "tbody tr:nth-child(even){background:#f8fafc}"
+    "tbody tr:hover{background:#eef2f7}"
+    "code{background:#eff1f3;padding:.1rem .3rem;border-radius:4px;font-size:.92em}"
+    "a{color:#0969da;text-decoration:none}a:hover{text-decoration:underline}"
     ".iteration,.eval-group{margin-bottom:2rem}"
-    "details.run{border:1px solid #949494;border-radius:4px;margin:.5rem 0;padding:.4rem .8rem}"
+    "details.run,div.run{border:1px solid #949494;border-left:6px solid #59636e;border-radius:6px;"
+    "margin:.5rem 0;padding:.55rem .9rem;background:#ffffff}"
+    "details.run[data-failed='true'],div.run[data-failed='true']{border-left-color:#cf222e;background:#fff5f5}"
     "details.run>summary{cursor:pointer;font-weight:600}"
     "details.assertion{margin:.4rem 0 .4rem 1rem}"
     "details.assertion>summary{cursor:pointer}"
     "details.assertion pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:24rem;"
     "background:#f6f8fa;padding:.6rem;border-radius:4px}"
-    ".failures-filter{margin:.5rem 0 1rem}"
+    ".failures-filter{background:#eef2f7;border-radius:8px;padding:.6rem .9rem;margin:.5rem 0 1.25rem}"
+    ".failures-filter input{accent-color:#0969da;width:1rem;height:1rem;vertical-align:-2px}"
+    ".status-ok{color:#116329;font-weight:600}"
+    ".status-failed{color:#cf222e;font-weight:600}"
+    ".status-warn{color:#9a6700;font-weight:600}"
+    ".status-skipped{color:#59636e}"
+    "@media (prefers-color-scheme: dark){"
+    "body{background:#0d1117;color:#e6edf3}"
+    "h2{border-bottom-color:#30363d}"
+    "th{background:#161b22}"
+    "tbody tr:nth-child(even){background:#151a21}"
+    "tbody tr:hover{background:#1c2534}"
+    "code{background:#1c2534}"
+    "a{color:#58a6ff}"
+    "details.run,div.run{background:#0d1117;border-color:#6e7681}"
+    "details.run[data-failed='true'],div.run[data-failed='true']{background:#2b1418;border-left-color:#f85149}"
+    "details.assertion pre{background:#161b22}"
+    ".failures-filter{background:#161b22}"
+    ".status-ok{color:#3fb950}.status-failed{color:#f85149}.status-warn{color:#d29922}"
+    ".status-skipped{color:#8b949e}"
+    "}"
     "@media print{"
     ".run,.eval-group{display:block !important}"
     "details:not([open])>*:not(summary){display:block}"
@@ -2171,10 +2202,11 @@ def _html_suite_anchor(idx: int, skill: str) -> str:
     return f"suite-{idx}-{_html_slug(skill)}"
 
 
-def _html_cell(value, anchor: str | None = None) -> str:
+def _html_cell(value, anchor: str | None = None, class_name: str | None = None) -> str:
+    cls = f' class="{_html(class_name)}"' if class_name else ""
     if anchor:
-        return f'<td><a href="#{_html(anchor)}">{_html(value)}</a></td>'
-    return f"<td>{_html(value)}</td>"
+        return f'<td{cls}><a href="#{_html(anchor)}">{_html(value)}</a></td>'
+    return f"<td{cls}>{_html(value)}</td>"
 
 
 def _print_html_head(title: str) -> None:
@@ -2241,7 +2273,15 @@ def _print_html_report(
     print("</tr></thead><tbody>")
     for row in _benchmark_rows(benchmark):
         anchor = (run_anchors or {}).get(row[0])
-        cells = [_html_cell(row[0], anchor)] + [_html_cell(cell) for cell in row[1:]]
+        rate_match = re.match(r"\s*([0-9.]+)%", row[1]) if len(row) > 1 else None
+        rate = float(rate_match.group(1)) if rate_match else None
+        rate_class = None
+        if rate is not None:
+            rate_class = "status-ok" if rate >= 90 else "status-warn" if rate >= 50 else "status-failed"
+        cells = [_html_cell(row[0], anchor)]
+        if len(row) > 1:
+            cells.append(_html_cell(row[1], class_name=rate_class))
+            cells.extend(_html_cell(cell) for cell in row[2:])
         print("<tr>" + "".join(cells) + "</tr>")
     print("</tbody></table>")
     deltas = _benchmark_deltas(benchmark)
@@ -2578,7 +2618,15 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
             row["cost"],
             row["pass_rates"],
         ]
-        rendered = [_html_cell(row["skill"], suite_anchors[idx])] + [_html_cell(cell) for cell in cells]
+        status_class = {
+            "ok": "status-ok",
+            "failed_assertions": "status-failed",
+            "failed": "status-failed",
+            "error": "status-failed",
+            "skipped": "status-skipped",
+        }.get(str(row["status"]).lower())
+        rendered = [_html_cell(row["skill"], suite_anchors[idx]), _html_cell(row["status"], class_name=status_class)]
+        rendered.extend(_html_cell(cell) for cell in cells[1:])
         print("<tr>" + "".join(rendered) + "</tr>")
     print("</tbody></table>")
     for idx, row in enumerate(rows):
