@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -2081,14 +2083,166 @@ def _html(value) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _print_html_report(iter_name: str, benchmark: dict, summary: dict) -> None:
+_HTML_CSS = (
+    "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
+    "table{border-collapse:collapse;margin:1rem 0;width:100%}"
+    "th,td{border:1px solid #949494;padding:.45rem;text-align:left;vertical-align:top}"
+    "th{background:#f6f8fa}code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
+    ".iteration,.eval-group{margin-bottom:2rem}"
+    "details.run{border:1px solid #949494;border-radius:4px;margin:.5rem 0;padding:.4rem .8rem}"
+    "details.run>summary{cursor:pointer;font-weight:600}"
+    "details.assertion{margin:.4rem 0 .4rem 1rem}"
+    "details.assertion>summary{cursor:pointer}"
+    "details.assertion pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:24rem;"
+    "background:#f6f8fa;padding:.6rem;border-radius:4px}"
+    ".failures-filter{margin:.5rem 0 1rem}"
+    "@media print{"
+    ".run,.eval-group{display:block !important}"
+    "details:not([open])>*:not(summary){display:block}"
+    "details{break-inside:avoid}"
+    "}"
+)
+
+# Static script: the failures-only toggle plus anchor reveal. It contains no
+# interpolated data; evidence text is only ever rendered escaped into the body.
+_HTML_SCRIPT = """<script>
+(function () {
+  var toggle = document.getElementById('failures-only');
+  var status = document.getElementById('filter-status');
+  function apply() {
+    if (!toggle) { return; }
+    var only = toggle.checked;
+    document.querySelectorAll('.run').forEach(function (el) {
+      el.style.display = (!only || el.getAttribute('data-failed') === 'true') ? '' : 'none';
+    });
+    document.querySelectorAll('.eval-group').forEach(function (el) {
+      var keep = el.getAttribute('data-failed') === 'true' || el.querySelector('.run[data-failed="true"]');
+      el.style.display = (!only || keep) ? '' : 'none';
+    });
+    if (status) {
+      var n = document.querySelectorAll('.run[data-failed="true"]').length;
+      status.textContent = only ? ('Showing ' + n + ' failed run' + (n === 1 ? '' : 's')) : 'Showing all runs';
+    }
+  }
+  function reveal(target) {
+    if (!target) { return; }
+    if (toggle && toggle.checked) { toggle.checked = false; }
+    apply();
+    var el = target;
+    while (el) {
+      if (el.tagName === 'DETAILS') { el.open = true; }
+      el = el.parentElement;
+    }
+    target.querySelectorAll('details.run, details.assertion').forEach(function (d) { d.open = true; });
+    if (!target.hasAttribute('tabindex')) { target.setAttribute('tabindex', '-1'); }
+    target.focus();
+  }
+  if (toggle) {
+    toggle.addEventListener('change', apply);
+    apply();
+  }
+  document.querySelectorAll('a[href^="#"]').forEach(function (link) {
+    link.addEventListener('click', function () {
+      reveal(document.getElementById(link.getAttribute('href').slice(1)));
+    });
+  });
+  if (window.location.hash) {
+    reveal(document.getElementById(window.location.hash.slice(1)));
+  }
+})();
+</script>"""
+
+
+def _html_slug(*parts) -> str:
+    slug = "-".join(str(p) for p in parts)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", slug).strip("-").lower()
+    return slug or "x"
+
+
+def _html_run_anchor(iter_name: str, eval_name: str, agent: str, config_rel: str) -> str:
+    # The slug is lossy (case/punctuation collapse), so append a short stable
+    # hash of the exact parts to keep ids unique.
+    raw = "\x00".join(str(p) for p in (iter_name, eval_name, agent, config_rel))
+    digest = hashlib.sha1(raw.encode()).hexdigest()[:8]
+    return f"run-{_html_slug(iter_name, eval_name, agent, config_rel)}-{digest}"
+
+
+def _html_suite_anchor(idx: int, skill: str) -> str:
+    return f"suite-{idx}-{_html_slug(skill)}"
+
+
+def _html_cell(value, anchor: str | None = None) -> str:
+    if anchor:
+        return f'<td><a href="#{_html(anchor)}">{_html(value)}</a></td>'
+    return f"<td>{_html(value)}</td>"
+
+
+def _print_html_head(title: str) -> None:
+    print(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{_html(title)}</title>"
+        f"<style>{_HTML_CSS}</style></head><body>"
+        f"<h1>{_html(title)}</h1>"
+        '<p class="failures-filter"><label>'
+        '<input type="checkbox" id="failures-only"> Failures only</label> '
+        '<span id="filter-status" role="status" aria-live="polite"></span></p>'
+        "<noscript><style>.failures-filter{display:none}</style></noscript>"
+    )
+
+
+def _print_html_script() -> None:
+    print(_HTML_SCRIPT)
+
+
+def _html_run_entries(iter_dir: Path, failures_only: bool = False):
+    """Yield (eval_dir, agent_dir, config_dir, grading) for rendered runs.
+
+    One shared traversal for the anchor map and the details printer, applying
+    the same skip rules as the details rendering: the run needs a readable
+    grading.json, and under failures_only it needs at least one failed
+    assertion.
+    """
+    for eval_dir in sorted(iter_dir.glob("eval-*")):
+        for agent_dir in sorted(eval_dir.iterdir()):
+            if not agent_dir.is_dir():
+                continue
+            for config_dir in _leaf_config_dirs(agent_dir):
+                grading_path = config_dir / "grading.json"
+                if not grading_path.exists():
+                    continue
+                try:
+                    with open(grading_path, encoding="utf-8") as f:
+                        grading = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if failures_only and not grading.get("summary", {}).get("failed", 0):
+                    continue
+                yield eval_dir, agent_dir, config_dir, grading
+
+
+def _html_run_anchors(entries, iter_name: str) -> dict[str, str]:
+    """First rendered run-detail anchor per benchmark config key (agent_config)."""
+    anchors: dict[str, str] = {}
+    for eval_dir, agent_dir, config_dir, _grading in entries:
+        config_rel = str(config_dir.relative_to(agent_dir))
+        key = f"{agent_dir.name}_{config_rel.split('/')[0]}"
+        anchors.setdefault(key, _html_run_anchor(iter_name, eval_dir.name, agent_dir.name, config_rel))
+    return anchors
+
+
+def _print_html_report(
+    iter_name: str, benchmark: dict, summary: dict, run_anchors: dict[str, str] | None = None
+) -> None:
     print(f'<section class="iteration"><h2>{_html(iter_name)}</h2>')
     print("<table><thead><tr>")
     for column in REPORT_COLUMNS:
         print(f"<th>{_html(column)}</th>")
     print("</tr></thead><tbody>")
     for row in _benchmark_rows(benchmark):
-        print("<tr>" + "".join(f"<td>{_html(cell)}</td>" for cell in row) + "</tr>")
+        anchor = (run_anchors or {}).get(row[0])
+        cells = [_html_cell(row[0], anchor)] + [_html_cell(cell) for cell in row[1:]]
+        print("<tr>" + "".join(cells) + "</tr>")
     print("</tbody></table>")
     deltas = _benchmark_deltas(benchmark)
     if deltas:
@@ -2172,43 +2326,47 @@ def _print_eval_details(iter_dir: Path, show_evidence: bool, markdown: bool, fai
                             console.print(f"    [{style}]{detail}[/{style}]")
 
 
-def _print_html_eval_details(iter_dir: Path, show_evidence: bool, failures_only: bool = False) -> None:
-    for eval_dir in sorted(iter_dir.glob("eval-*")):
-        runs: list[str] = []
-        for agent_dir in sorted(eval_dir.iterdir()):
-            if not agent_dir.is_dir():
-                continue
-            for config_dir in _leaf_config_dirs(agent_dir):
-                grading_path = config_dir / "grading.json"
-                if not grading_path.exists():
-                    continue
-                with open(grading_path, encoding="utf-8") as f:
-                    grading = json.load(f)
-                summary = grading.get("summary", {})
-                if failures_only and summary.get("failed", 0) == 0:
-                    continue
-                label = f"{agent_dir.name}/{config_dir.relative_to(agent_dir)}"
-                skipped = summary.get("skipped", 0)
-                skipped_note = f", {skipped} skipped" if skipped else ""
-                line = (
-                    f"{label}: {summary.get('passed', 0)}/{summary.get('total', 0)} passed "
-                    f"({summary.get('pass_rate', 0):.0%}{skipped_note})"
+def _print_html_eval_details(entries, iter_name: str, show_evidence: bool) -> None:
+    groups: dict[str, list[str]] = {}
+    for eval_dir, agent_dir, config_dir, grading in entries:
+        summary = grading.get("summary", {})
+        config_rel = str(config_dir.relative_to(agent_dir))
+        label = f"{agent_dir.name}/{config_rel}"
+        skipped = summary.get("skipped", 0)
+        skipped_note = f", {skipped} skipped" if skipped else ""
+        line = (
+            f"{label}: {summary.get('passed', 0)}/{summary.get('total', 0)} passed "
+            f"({summary.get('pass_rate', 0):.0%}{skipped_note})"
+        )
+        evidence_html = ""
+        if show_evidence:
+            failed = [result for result in grading.get("assertion_results", []) if not result.get("passed")]
+            if failed:
+                evidence_html = "".join(
+                    '<details class="assertion" open><summary>'
+                    f"<strong>{'SKIPPED' if result.get('skipped') else 'FAIL'}</strong> "
+                    f"{_html(result.get('text'))}</summary>"
+                    f'<pre tabindex="0">{_html(result.get("evidence"))}</pre>'
+                    "</details>"
+                    for result in failed
                 )
-                details = ""
-                if show_evidence:
-                    failed = [result for result in grading.get("assertion_results", []) if not result.get("passed")]
-                    if failed:
-                        items = "".join(
-                            "<li>"
-                            f"<strong>{'SKIPPED' if result.get('skipped') else 'FAIL'}</strong> "
-                            f"{_html(result.get('text'))}: {_html(result.get('evidence'))}"
-                            "</li>"
-                            for result in failed
-                        )
-                        details = f"<ul>{items}</ul>"
-                runs.append(f"<li>{_html(line)}{details}</li>")
-        if runs:
-            print(f"<h3>{_html(eval_dir.name)}</h3><ul>{''.join(runs)}</ul>")
+        anchor = _html_run_anchor(iter_name, eval_dir.name, agent_dir.name, config_rel)
+        has_failures = "true" if summary.get("failed", 0) else "false"
+        if evidence_html:
+            # --show-evidence means evidenced runs start expanded.
+            run_html = (
+                f'<details class="run" id="{_html(anchor)}" data-failed="{has_failures}" tabindex="-1" open>'
+                f"<summary>{_html(line)}</summary>{evidence_html}</details>"
+            )
+        else:
+            # Nothing to expand: render a plain element, not an empty details.
+            run_html = (
+                f'<div class="run" id="{_html(anchor)}" data-failed="{has_failures}" tabindex="-1">'
+                f"<strong>{_html(line)}</strong></div>"
+            )
+        groups.setdefault(eval_dir.name, []).append(run_html)
+    for eval_name, runs in groups.items():
+        print(f'<section class="eval-group"><h3>{_html(eval_name)}</h3>{"".join(runs)}</section>')
     print("</section>")
 
 
@@ -2367,18 +2525,26 @@ def _print_run_all_failures(rows: list[dict], *, markdown: bool) -> None:
                     console.print(f"    [red]{assertion}[/red]")
 
 
+def _run_all_row_failed(row: dict) -> bool:
+    """True when a run-all row counts as a failure for filtering purposes.
+
+    Mirrors the CLI `--failures-only` predicate: failed runs, errors, or a
+    failed/error status. Skipped-only rows (a reason, no failures) are False.
+    """
+    if row.get("failed_runs"):
+        return True
+    for key in ("failed", "errors"):
+        try:
+            if int(row.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return str(row.get("status", "")).lower() in {"failed", "error"}
+
+
 def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -> None:
-    print(
-        '<!doctype html><html><head><meta charset="utf-8">'
-        "<title>agent-skill-eval run-all report</title>"
-        "<style>"
-        "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
-        "table{border-collapse:collapse;margin:1rem 0;width:100%}"
-        "th,td{border:1px solid #ddd;padding:.45rem;text-align:left;vertical-align:top}"
-        "th{background:#f6f8fa}code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
-        "</style></head><body>"
-    )
-    print(f"<h1>agent-skill-eval run-all report</h1><p>{_html(manifest_path)}</p>")
+    _print_html_head("agent-skill-eval run-all report")
+    print(f"<p>{_html(manifest_path)}</p>")
     print(f"<p>{_html(_run_all_summary_line(manifest))}</p>")
     print("<table><thead><tr>")
     columns = [
@@ -2396,9 +2562,12 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
     for column in columns:
         print(f"<th>{_html(column)}</th>")
     print("</tr></thead><tbody>")
-    for row in rows:
+    suite_anchors = [
+        _html_suite_anchor(idx, row["skill"]) if (row.get("failed_runs") or row.get("reason")) else None
+        for idx, row in enumerate(rows)
+    ]
+    for idx, row in enumerate(rows):
         cells = [
-            row["skill"],
             row["status"],
             row["cases"],
             row["completed"],
@@ -2409,28 +2578,42 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
             row["cost"],
             row["pass_rates"],
         ]
-        print("<tr>" + "".join(f"<td>{_html(cell)}</td>" for cell in cells) + "</tr>")
+        rendered = [_html_cell(row["skill"], suite_anchors[idx])] + [_html_cell(cell) for cell in cells]
+        print("<tr>" + "".join(rendered) + "</tr>")
     print("</tbody></table>")
-    for row in rows:
+    for idx, row in enumerate(rows):
         failed_runs = row.get("failed_runs") or []
         if not failed_runs and not row.get("reason"):
             continue
-        print(f"<h2>{_html(row['skill'])}</h2>")
+        anchor = suite_anchors[idx]
+        section_failed = "true" if _run_all_row_failed(row) else "false"
+        print(
+            f'<section class="eval-group" id="{_html(anchor)}" data-failed="{section_failed}" tabindex="-1">'
+            f"<h2>{_html(row['skill'])}</h2>"
+        )
         if row.get("reason"):
             print(f"<p>{_html(row['reason'])}</p>")
-        if failed_runs:
-            print("<ul>")
-            for run in failed_runs:
-                label = (
-                    f"{run.get('eval_id')} / {run.get('agent')} / "
-                    f"{'with_skill' if run.get('with_skill') else 'without_skill'}"
+        for run_idx, run in enumerate(failed_runs):
+            label = (
+                f"{run.get('eval_id')} / {run.get('agent')} / "
+                f"{'with_skill' if run.get('with_skill') else 'without_skill'}"
+            )
+            assertions = "".join(f"<li>{_html(a)}</li>" for a in run.get("failed_assertions") or [])
+            run_id = f"{anchor}-run-{run_idx}"
+            summary_html = f"<code>{_html(label)}</code>: {_html(_format_pass_rate(run.get('pass_rate')))}"
+            if assertions:
+                # Failed runs are shown expanded: they are the point of the section.
+                print(
+                    f'<details class="run" data-failed="true" id="{_html(run_id)}" tabindex="-1" open>'
+                    f"<summary>{summary_html}</summary><ul>{assertions}</ul></details>"
                 )
-                assertions = "".join(f"<li>{_html(a)}</li>" for a in run.get("failed_assertions") or [])
-                print(f"<li><code>{_html(label)}</code>: {_html(_format_pass_rate(run.get('pass_rate')))}")
-                if assertions:
-                    print(f"<ul>{assertions}</ul>")
-                print("</li>")
-            print("</ul>")
+            else:
+                print(
+                    f'<div class="run" data-failed="true" id="{_html(run_id)}" tabindex="-1">'
+                    f"<strong>{summary_html}</strong></div>"
+                )
+        print("</section>")
+    _print_html_script()
     print("</body></html>")
 
 
@@ -2578,21 +2761,14 @@ def report(
 
     markdown = fmt == "markdown"
     if fmt == "html":
-        print(
-            '<!doctype html><html><head><meta charset="utf-8">'
-            "<title>agent-skill-eval report</title>"
-            "<style>"
-            "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
-            "table{border-collapse:collapse;margin:1rem 0;width:100%}"
-            "th,td{border:1px solid #ddd;padding:.45rem;text-align:left}"
-            "th{background:#f6f8fa}.iteration{margin-bottom:2rem}"
-            "code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
-            "</style></head><body><h1>agent-skill-eval report</h1>"
-        )
+        _print_html_head("agent-skill-eval report")
     for iter_dir in iteration_dirs:
         benchmark_path = iter_dir / "benchmark.json"
         if not benchmark_path.exists():
-            console.print(f"[yellow]No benchmark.json in {iter_dir.name}[/yellow]")
+            if fmt == "html":
+                print(f'<p class="warning">{_html(f"No benchmark.json in {iter_dir.name} — skipped")}</p>')
+            else:
+                console.print(f"[yellow]No benchmark.json in {iter_dir.name}[/yellow]")
             continue
 
         with open(benchmark_path, encoding="utf-8") as f:
@@ -2600,8 +2776,14 @@ def report(
         summary = load_summary(iter_dir) or {}
 
         if fmt == "html":
-            _print_html_report(iter_dir.name, benchmark, summary)
-            _print_html_eval_details(iter_dir, show_evidence, failures_only=failures_only)
+            entries = list(_html_run_entries(iter_dir, failures_only=failures_only))
+            _print_html_report(
+                iter_dir.name,
+                benchmark,
+                summary,
+                run_anchors=_html_run_anchors(entries, iter_dir.name),
+            )
+            _print_html_eval_details(entries, iter_dir.name, show_evidence)
         elif markdown:
             _print_markdown_report(iter_dir.name, benchmark, summary)
             _print_eval_details(iter_dir, show_evidence, markdown, failures_only=failures_only)
@@ -2613,6 +2795,7 @@ def report(
             _print_table_report(iter_dir.name, benchmark, summary)
             _print_eval_details(iter_dir, show_evidence, markdown, failures_only=failures_only)
     if fmt == "html":
+        _print_html_script()
         print("</body></html>")
 
 

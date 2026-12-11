@@ -73,7 +73,7 @@ Repo sweeps accept the same source-repo, model, timeout/retry, budget, pricing, 
 agent-skill-eval report-all --workspace ./eval-workspace [--format table|markdown|html|json] [--failures-only]
 ```
 
-Summarizes a repo-level `run-all` manifest with suite status, pass rates, duration, token totals, cost totals, and failure details. Use `--format markdown` for MR notes, `--format html` for a static artifact, and `--format json` when another tool should consume the raw manifest.
+Summarizes a repo-level `run-all` manifest with suite status, pass rates, duration, token totals, cost totals, and failure details. Use `--format markdown` for MR notes, `--format html` for a self-contained interactive HTML file (see [Reading results](results.md); in `report-all` HTML, failed assertions list inside the expanded failed run, and the toggle keeps error sections visible while hiding skipped-only ones), and `--format json` when another tool should consume the raw manifest.
 ## `rerun-failed`
 
 ```bash
