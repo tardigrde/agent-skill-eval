@@ -9,3 +9,4 @@ eval-workspace/
 .env
 uv.lock
 .coverage
+site/
