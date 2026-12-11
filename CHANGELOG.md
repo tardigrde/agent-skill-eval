@@ -6,6 +6,21 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.16.1 (2026-12-11)
+
+### Bug Fixes
+
+- **ci**: Only publish to PyPI when semantic-release cut a release
+  ([`7b6c133`](https://github.com/tardigrde/agent-skill-eval/commit/7b6c133097bc50964dc1be590930745ee5543128))
+
+The workflow built and published on every push to main, including docs-only pushes where
+  semantic-release made no bump, re-uploading the current version and failing on PyPI with File
+  already exists (PR #22) or earlier during attestation (PR #34). Add a detection step comparing the
+  pyproject version against the triggering commit and gate Build/Publish on it. This fix commit also
+  recovers the half-released 0.16.0 (tag and GitHub release exist, PyPI publish died on a Rekor
+  500): on merge semantic-release cuts 0.16.1 and publishes that instead.
+
+
 ## v0.16.0 (2026-12-11)
 
 ### Bug Fixes
