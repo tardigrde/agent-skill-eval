@@ -6,6 +6,64 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.16.0 (2026-12-11)
+
+### Bug Fixes
+
+- **report**: Address review findings on interactive HTML
+  ([`bea742c`](https://github.com/tardigrde/agent-skill-eval/commit/bea742cd0c4201056f032c727db3ddcb5cba51b2))
+
+Anchors: hashed run ids so slug collisions cannot duplicate ids, and anchors are built from the same
+  filtered run traversal that renders details, so benchmark links never point at missing or
+  filtered-out runs. Evidence requested with --show-evidence (and failed runs in report-all) renders
+  open; runs with nothing to expand render as plain elements. Missing benchmark.json emits an
+  escaped HTML note instead of stdout console text in HTML mode. Run-all error sections carry their
+  own data-failed and stay visible under the toggle; anchor navigation clears the filter, opens the
+  target, and moves focus. Print CSS forces closed/filtered content visible, evidence <pre> wraps
+  and scrolls by keyboard, the filter announces counts via a live region and hides itself without
+  JavaScript, and the document gains lang/viewport plus darker borders. Shared suite-anchor and cell
+  helpers remove duplicated link construction.
+
+### Chores
+
+- Ignore local eval-run artifact directories
+  ([`5301fe1`](https://github.com/tardigrde/agent-skill-eval/commit/5301fe123c61437406872009ad4d1f82c24549f3))
+
+eval-run-*/ and proof-run-*/ hold generated run exports and baselines (hundreds of MB in one
+  observed case). Keep them out of the source tree.
+
+### Documentation
+
+- Publish docs/ to GitHub Pages via MkDocs
+  ([`1c7a77b`](https://github.com/tardigrde/agent-skill-eval/commit/1c7a77b7dbcfe274866bcd12f064ef8777374fd4))
+
+Add mkdocs.yml (Material theme, flat nav in reading order, ADR included), a short docs/index.md
+  landing page, and a Pages workflow that strict-builds on PRs and deploys on push to main. Links
+  from docs pages to repo-root files (README, schemas/, skills/, examples/) now use absolute GitHub
+  URLs so they work in both the repo view and the built site. site/ is gitignored.
+
+- Split README into slim front page and flat docs pages
+  ([`9b67839`](https://github.com/tardigrde/agent-skill-eval/commit/9b67839c5c21727fa615fc1a030092e3655275fa))
+
+README drops from 885 to 95 lines: pitch, install, first run, backends warning, example skills, and
+  a documentation index. Content moves verbatim (headings renamed only where clearer) into eight
+  flat pages under docs/: getting-started, evals, grading, backends, running, results, live-effects,
+  and cli-reference. Each page opens with a plain summary of what it covers. Cross-links fixed for
+  the new locations; the existing docs/adr record is untouched. Link and heading audits pass, full
+  test suite green.
+
+### Features
+
+- **report**: Make HTML reports interactive in a single file
+  ([`e39742c`](https://github.com/tardigrde/agent-skill-eval/commit/e39742c4cf211adfa3ce298226c5a51e25433787))
+
+report --format html now emits a standalone document: benchmark rows link to collapsible run
+  sections, assertion evidence expands in place, and a failures-only toggle filters runs and eval
+  groups client-side. report-all HTML gets the same treatment with suite anchors. All CSS/JS is
+  inline and static; dynamic text including anchor ids stays escaped through _html(), so untrusted
+  evidence cannot inject markup. Table and Markdown output unchanged.
+
+
 ## v0.15.0 (2026-12-11)
 
 ### Bug Fixes
