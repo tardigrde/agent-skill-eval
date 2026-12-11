@@ -99,7 +99,7 @@ agent-skill-eval init my-skill --template basic
 This scaffolds `my-skill/SKILL.md` (frontmatter template), `my-skill/evals/evals.json`, and `my-skill/evals/files/` for fixtures. Templates are `basic`, `review-diff`, `commit-pr`, and `config-validator`; each includes a negative control and mostly deterministic assertions.
 ## Example skills
 
-Five example skills ship with the repo, chosen to exercise different grading surfaces. The [README](../README.md#example-skills) lists them and links to each skill. The layout is the same in every example: [`skills/`](../skills/) holds the artifact being evaluated, and [`examples/`](../examples/) holds its test cases. That split lets you test one skill against many suites, or one suite against many skill versions.
+Five example skills ship with the repo, chosen to exercise different grading surfaces. The [README](https://github.com/tardigrde/agent-skill-eval/blob/main/README.md#example-skills) lists them and links to each skill. The layout is the same in every example: [`skills/`](https://github.com/tardigrde/agent-skill-eval/tree/main/skills) holds the artifact being evaluated, and [`examples/`](https://github.com/tardigrde/agent-skill-eval/tree/main/examples) holds its test cases. That split lets you test one skill against many suites, or one suite against many skill versions.
 ## Agent-specific details
 
 | Agent | Command | Skill install path |

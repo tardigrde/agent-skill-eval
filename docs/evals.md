@@ -89,7 +89,7 @@ controls that prove the skill does not activate on adjacent read-only prompts.
 }
 ```
 
-A JSON Schema for this format ships at [`schemas/evals.schema.json`](../schemas/evals.schema.json) — point your editor at it for autocompletion, and run `agent-skill-eval validate <file>` in CI.
+A JSON Schema for this format ships at [`schemas/evals.schema.json`](https://github.com/tardigrde/agent-skill-eval/blob/main/schemas/evals.schema.json) — point your editor at it for autocompletion, and run `agent-skill-eval validate <file>` in CI.
 
 ### Eval fields
 

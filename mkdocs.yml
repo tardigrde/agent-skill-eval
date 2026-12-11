@@ -1,0 +1,32 @@
+site_name: agent-skill-eval
+site_description: Evaluate agent skills through the real coding harnesses — Claude Code, Codex, and OpenCode — with and without the skill.
+repo_url: https://github.com/tardigrde/agent-skill-eval
+repo_name: tardigrde/agent-skill-eval
+
+docs_dir: docs
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+
+markdown_extensions:
+  - tables
+  - fenced_code
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Writing evals: evals.md
+  - Grading: grading.md
+  - Backends: backends.md
+  - Running evals: running.md
+  - Reading results: results.md
+  - Live side effects: live-effects.md
+  - CLI reference: cli-reference.md
+  - Design records:
+      - ADR 0001 — Harbor backend: adr/0001-harbor-backend.md
