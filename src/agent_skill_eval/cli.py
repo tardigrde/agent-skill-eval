@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -2081,14 +2082,96 @@ def _html(value) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _print_html_report(iter_name: str, benchmark: dict, summary: dict) -> None:
+_HTML_CSS = (
+    "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
+    "table{border-collapse:collapse;margin:1rem 0;width:100%}"
+    "th,td{border:1px solid #ddd;padding:.45rem;text-align:left;vertical-align:top}"
+    "th{background:#f6f8fa}code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
+    ".iteration,.eval-group{margin-bottom:2rem}"
+    "details.run{border:1px solid #ddd;border-radius:4px;margin:.5rem 0;padding:.4rem .8rem}"
+    "details.run>summary{cursor:pointer;font-weight:600}"
+    "details.assertion{margin:.4rem 0 .4rem 1rem}"
+    "details.assertion>summary{cursor:pointer}"
+    "details.assertion pre{white-space:pre-wrap;background:#f6f8fa;padding:.6rem;border-radius:4px}"
+    ".failures-filter{margin:.5rem 0 1rem}"
+)
+
+# Static script: the failures-only toggle. It contains no interpolated data;
+# evidence text is only ever rendered escaped into the HTML body.
+_HTML_SCRIPT = """<script>
+(function () {
+  var toggle = document.getElementById('failures-only');
+  if (!toggle) { return; }
+  function apply() {
+    var only = toggle.checked;
+    document.querySelectorAll('.run').forEach(function (el) {
+      el.style.display = (!only || el.getAttribute('data-failed') === 'true') ? '' : 'none';
+    });
+    document.querySelectorAll('.eval-group').forEach(function (el) {
+      var anyFailed = el.querySelector('.run[data-failed="true"]');
+      el.style.display = (!only || anyFailed) ? '' : 'none';
+    });
+  }
+  toggle.addEventListener('change', apply);
+  apply();
+})();
+</script>"""
+
+
+def _html_slug(*parts) -> str:
+    slug = "-".join(str(p) for p in parts)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", slug).strip("-").lower()
+    return slug or "x"
+
+
+def _html_run_anchor(iter_name: str, eval_name: str, agent: str, config_rel: str) -> str:
+    return f"run-{_html_slug(iter_name, eval_name, agent, config_rel)}"
+
+
+def _print_html_head(title: str) -> None:
+    print(
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"<title>{_html(title)}</title>"
+        f"<style>{_HTML_CSS}</style></head><body>"
+        f"<h1>{_html(title)}</h1>"
+        '<p class="failures-filter"><label>'
+        '<input type="checkbox" id="failures-only"> Failures only'
+        "</label></p>"
+    )
+
+
+def _print_html_script() -> None:
+    print(_HTML_SCRIPT)
+
+
+def _html_run_anchors(iter_dir: Path) -> dict[str, str]:
+    """First run-detail anchor per benchmark config key (agent_config)."""
+    anchors: dict[str, str] = {}
+    for eval_dir in sorted(iter_dir.glob("eval-*")):
+        for agent_dir in sorted(eval_dir.iterdir()):
+            if not agent_dir.is_dir():
+                continue
+            for config_dir in _leaf_config_dirs(agent_dir):
+                config_rel = str(config_dir.relative_to(agent_dir))
+                key = f"{agent_dir.name}_{config_rel.split('/')[0]}"
+                anchors.setdefault(key, _html_run_anchor(iter_dir.name, eval_dir.name, agent_dir.name, config_rel))
+    return anchors
+
+
+def _print_html_report(
+    iter_name: str, benchmark: dict, summary: dict, run_anchors: dict[str, str] | None = None
+) -> None:
     print(f'<section class="iteration"><h2>{_html(iter_name)}</h2>')
     print("<table><thead><tr>")
     for column in REPORT_COLUMNS:
         print(f"<th>{_html(column)}</th>")
     print("</tr></thead><tbody>")
     for row in _benchmark_rows(benchmark):
-        print("<tr>" + "".join(f"<td>{_html(cell)}</td>" for cell in row) + "</tr>")
+        cells = [f"<td>{_html(cell)}</td>" for cell in row]
+        anchor = (run_anchors or {}).get(row[0])
+        if anchor:
+            cells[0] = f'<td><a href="#{_html(anchor)}">{_html(row[0])}</a></td>'
+        print("<tr>" + "".join(cells) + "</tr>")
     print("</tbody></table>")
     deltas = _benchmark_deltas(benchmark)
     if deltas:
@@ -2194,21 +2277,28 @@ def _print_html_eval_details(iter_dir: Path, show_evidence: bool, failures_only:
                     f"{label}: {summary.get('passed', 0)}/{summary.get('total', 0)} passed "
                     f"({summary.get('pass_rate', 0):.0%}{skipped_note})"
                 )
-                details = ""
+                evidence_html = ""
                 if show_evidence:
                     failed = [result for result in grading.get("assertion_results", []) if not result.get("passed")]
                     if failed:
-                        items = "".join(
-                            "<li>"
+                        evidence_html = "".join(
+                            '<details class="assertion"><summary>'
                             f"<strong>{'SKIPPED' if result.get('skipped') else 'FAIL'}</strong> "
-                            f"{_html(result.get('text'))}: {_html(result.get('evidence'))}"
-                            "</li>"
+                            f"{_html(result.get('text'))}</summary>"
+                            f"<pre>{_html(result.get('evidence'))}</pre>"
+                            "</details>"
                             for result in failed
                         )
-                        details = f"<ul>{items}</ul>"
-                runs.append(f"<li>{_html(line)}{details}</li>")
+                anchor = _html_run_anchor(
+                    iter_dir.name, eval_dir.name, agent_dir.name, str(config_dir.relative_to(agent_dir))
+                )
+                has_failures = "true" if summary.get("failed", 0) else "false"
+                runs.append(
+                    f'<details class="run" id="{_html(anchor)}" data-failed="{has_failures}">'
+                    f"<summary>{_html(line)}</summary>{evidence_html}</details>"
+                )
         if runs:
-            print(f"<h3>{_html(eval_dir.name)}</h3><ul>{''.join(runs)}</ul>")
+            print(f'<section class="eval-group"><h3>{_html(eval_dir.name)}</h3>{"".join(runs)}</section>')
     print("</section>")
 
 
@@ -2368,17 +2458,8 @@ def _print_run_all_failures(rows: list[dict], *, markdown: bool) -> None:
 
 
 def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -> None:
-    print(
-        '<!doctype html><html><head><meta charset="utf-8">'
-        "<title>agent-skill-eval run-all report</title>"
-        "<style>"
-        "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
-        "table{border-collapse:collapse;margin:1rem 0;width:100%}"
-        "th,td{border:1px solid #ddd;padding:.45rem;text-align:left;vertical-align:top}"
-        "th{background:#f6f8fa}code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
-        "</style></head><body>"
-    )
-    print(f"<h1>agent-skill-eval run-all report</h1><p>{_html(manifest_path)}</p>")
+    _print_html_head("agent-skill-eval run-all report")
+    print(f"<p>{_html(manifest_path)}</p>")
     print(f"<p>{_html(_run_all_summary_line(manifest))}</p>")
     print("<table><thead><tr>")
     columns = [
@@ -2396,7 +2477,7 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
     for column in columns:
         print(f"<th>{_html(column)}</th>")
     print("</tr></thead><tbody>")
-    for row in rows:
+    for idx, row in enumerate(rows):
         cells = [
             row["skill"],
             row["status"],
@@ -2409,28 +2490,35 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
             row["cost"],
             row["pass_rates"],
         ]
-        print("<tr>" + "".join(f"<td>{_html(cell)}</td>" for cell in cells) + "</tr>")
+        rendered = [f"<td>{_html(cell)}</td>" for cell in cells]
+        if row.get("failed_runs") or row.get("reason"):
+            anchor = f"suite-{idx}-{_html_slug(row['skill'])}"
+            rendered[0] = f'<td><a href="#{_html(anchor)}">{_html(row["skill"])}</a></td>'
+        print("<tr>" + "".join(rendered) + "</tr>")
     print("</tbody></table>")
-    for row in rows:
+    for idx, row in enumerate(rows):
         failed_runs = row.get("failed_runs") or []
         if not failed_runs and not row.get("reason"):
             continue
-        print(f"<h2>{_html(row['skill'])}</h2>")
+        anchor = f"suite-{idx}-{_html_slug(row['skill'])}"
+        print(f'<section class="eval-group" id="{_html(anchor)}"><h2>{_html(row["skill"])}</h2>')
         if row.get("reason"):
             print(f"<p>{_html(row['reason'])}</p>")
-        if failed_runs:
-            print("<ul>")
-            for run in failed_runs:
-                label = (
-                    f"{run.get('eval_id')} / {run.get('agent')} / "
-                    f"{'with_skill' if run.get('with_skill') else 'without_skill'}"
-                )
-                assertions = "".join(f"<li>{_html(a)}</li>" for a in run.get("failed_assertions") or [])
-                print(f"<li><code>{_html(label)}</code>: {_html(_format_pass_rate(run.get('pass_rate')))}")
-                if assertions:
-                    print(f"<ul>{assertions}</ul>")
-                print("</li>")
-            print("</ul>")
+        for run_idx, run in enumerate(failed_runs):
+            label = (
+                f"{run.get('eval_id')} / {run.get('agent')} / "
+                f"{'with_skill' if run.get('with_skill') else 'without_skill'}"
+            )
+            assertions = "".join(f"<li>{_html(a)}</li>" for a in run.get("failed_assertions") or [])
+            print(
+                f'<details class="run" data-failed="true" id="{_html(anchor)}-run-{run_idx}">'
+                f"<summary><code>{_html(label)}</code>: {_html(_format_pass_rate(run.get('pass_rate')))}</summary>"
+            )
+            if assertions:
+                print(f"<ul>{assertions}</ul>")
+            print("</details>")
+        print("</section>")
+    _print_html_script()
     print("</body></html>")
 
 
@@ -2578,17 +2666,7 @@ def report(
 
     markdown = fmt == "markdown"
     if fmt == "html":
-        print(
-            '<!doctype html><html><head><meta charset="utf-8">'
-            "<title>agent-skill-eval report</title>"
-            "<style>"
-            "body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}"
-            "table{border-collapse:collapse;margin:1rem 0;width:100%}"
-            "th,td{border:1px solid #ddd;padding:.45rem;text-align:left}"
-            "th{background:#f6f8fa}.iteration{margin-bottom:2rem}"
-            "code{background:#f6f8fa;padding:.1rem .25rem;border-radius:4px}"
-            "</style></head><body><h1>agent-skill-eval report</h1>"
-        )
+        _print_html_head("agent-skill-eval report")
     for iter_dir in iteration_dirs:
         benchmark_path = iter_dir / "benchmark.json"
         if not benchmark_path.exists():
@@ -2600,7 +2678,7 @@ def report(
         summary = load_summary(iter_dir) or {}
 
         if fmt == "html":
-            _print_html_report(iter_dir.name, benchmark, summary)
+            _print_html_report(iter_dir.name, benchmark, summary, run_anchors=_html_run_anchors(iter_dir))
             _print_html_eval_details(iter_dir, show_evidence, failures_only=failures_only)
         elif markdown:
             _print_markdown_report(iter_dir.name, benchmark, summary)
@@ -2613,6 +2691,7 @@ def report(
             _print_table_report(iter_dir.name, benchmark, summary)
             _print_eval_details(iter_dir, show_evidence, markdown, failures_only=failures_only)
     if fmt == "html":
+        _print_html_script()
         print("</body></html>")
 
 

@@ -112,7 +112,7 @@ How to read it: the **delta rows** are the skill's measured value per agent — 
 agent-skill-eval report --workspace <skill-workspace> [--iteration N] [--format table|markdown|html] [--show-evidence] [--failures-only]
 ```
 
-`--show-evidence` prints the evidence string for every failed or skipped assertion — the state diff for deterministic checks, the judge's reasoning for LLM checks. `--failures-only` limits the per-eval detail to runs that had at least one failed assertion. `--format markdown` emits a paste-ready table; `--format html` emits a standalone static HTML report.
+`--show-evidence` prints the evidence string for every failed or skipped assertion — the state diff for deterministic checks, the judge's reasoning for LLM checks. `--failures-only` limits the per-eval detail to runs that had at least one failed assertion. `--format markdown` emits a paste-ready table; `--format html` emits a single self-contained interactive HTML file (redirect stdout to save it): benchmark rows link to their run sections, runs and assertion evidence expand in place, and a "Failures only" toggle filters the page client-side. It works offline from a plain file and has no external assets.
 ## `status`
 
 ```bash
