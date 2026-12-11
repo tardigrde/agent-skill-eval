@@ -10,3 +10,5 @@ eval-workspace/
 uv.lock
 .coverage
 site/
+eval-run-*/
+proof-run-*/
