@@ -6,6 +6,20 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.16.2 (2026-12-11)
+
+### Bug Fixes
+
+- **report**: Give interactive HTML reports a readable style
+  ([`69b3951`](https://github.com/tardigrde/agent-skill-eval/commit/69b3951b031a6233f465819915262457cb26ebd4))
+
+The inline CSS was the pre-interactive minimum (system font, plain borders), so reports looked
+  unstyled. Restyle: centered max-width layout, zebra table rows with hover, colored
+  status/pass-rate classes, red left border on failed runs, styled failure filter, and a dark-mode
+  palette via prefers-color-scheme. Print rules are unchanged. Still one self-contained file with
+  inline CSS/JS only.
+
+
 ## v0.16.1 (2026-12-11)
 
 ### Bug Fixes
