@@ -57,6 +57,7 @@ class HarborRunOptions:
     grader_base_url: Optional[str] = None
     grader_key_file: Optional[Path] = None
     grader_allowed_models: Optional[tuple[str, ...]] = None
+    grader_api: Optional[str] = None
     eval_ids: list[str] = field(default_factory=list)
     side_effect_levels: list[str] = field(default_factory=list)
     base_image: str = "python:3.12-slim"
@@ -221,6 +222,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         "grader": {
             "model": options.grader_model,
             "base_url": options.grader_base_url,
+            "api": options.grader_api,
             "allowed_models": list(options.grader_allowed_models) if options.grader_allowed_models else None,
         },
     }
@@ -391,11 +393,12 @@ def _make_grader(options: HarborRunOptions):
         return None
     from agent_skill_eval.graders import LLMGrader
 
-    if not LLMGrader.has_credentials(options.grader_key_file):
+    if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api):
         return None
     return LLMGrader(
         model=options.grader_model,
         base_url=options.grader_base_url,
         api_key_file=options.grader_key_file,
         allowed_models=options.grader_allowed_models,
+        api=options.grader_api,
     )

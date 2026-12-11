@@ -4,9 +4,11 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+import typer
 from openai import OpenAIError
 
-from agent_skill_eval.graders import OPENWEBUI_GRADER_MODEL, LLMGrader
+from agent_skill_eval.cli import _grader_settings
+from agent_skill_eval.graders import DEFAULT_GRADER_MODEL, OPENWEBUI_GRADER_MODEL, LLMGrader
 
 
 class TestLLMGraderClient:
@@ -475,3 +477,197 @@ class TestLLMGraderFileListing:
 
         file_listing = grader._list_workspace_files(workspace)
         assert file_listing == "(empty workspace)"
+
+
+def _judge_payload(rows):
+    return json.dumps({"results": rows})
+
+
+class TestResponsesGrader:
+    def _grader_with_mock(self, mock_response):
+        grader = LLMGrader(model="muse-ember-1.1", base_url="https://api.meta.ai/v1/responses", api="responses")
+        mock_client = MagicMock()
+        mock_client.responses.create.return_value = mock_response
+        grader._client = mock_client
+        return grader, mock_client
+
+    def test_request_shape_and_parsing(self, tmp_path):
+        grader, mock_client = self._grader_with_mock(
+            MagicMock(
+                output_text=_judge_payload(
+                    [{"text": "The output contains hello", "passed": True, "evidence": "seen in output"}]
+                )
+            )
+        )
+        output_dir = tmp_path / "with_skill" / "test"
+        output_dir.mkdir(parents=True)
+
+        results = grader.grade(
+            assertions=["The output contains hello"],
+            agent_output="hello there",
+            output_dir=output_dir,
+            expected_output="hello",
+        )
+
+        assert len(results) == 1
+        assert results[0].passed is True
+        assert results[0].evidence == "seen in output"
+        kwargs = mock_client.responses.create.call_args.kwargs
+        assert kwargs["model"] == "muse-ember-1.1"
+        assert "strict grader" in kwargs["instructions"]
+        assert "The output contains hello" in kwargs["input"]
+        assert kwargs["max_output_tokens"] == 8192
+        assert kwargs["temperature"] == 0
+        assert kwargs["text"] == {"format": {"type": "json_object"}}
+
+    def test_api_inferred_from_base_url_suffix_and_normalized(self):
+        responses_grader = LLMGrader(base_url="https://api.meta.ai/v1/responses")
+        assert responses_grader.api == "responses"
+        assert responses_grader.base_url == "https://api.meta.ai/v1"
+
+        chat_grader = LLMGrader(base_url="https://example.com/v1/chat/completions")
+        assert chat_grader.api == "chat-completions"
+        assert chat_grader.base_url == "https://example.com/v1"
+
+    def test_responses_key_precedence_and_fallback(self, monkeypatch):
+        monkeypatch.setenv("RESPONSES_API_API_KEY", "resp-key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        grader = LLMGrader(api="responses")
+        assert grader._resolve_api_key() == "resp-key"
+        assert LLMGrader.has_credentials(api="responses") is True
+
+        monkeypatch.delenv("RESPONSES_API_API_KEY")
+        assert grader._resolve_api_key() == "or-key"
+
+    def test_responses_missing_key_raises(self, monkeypatch):
+        for name in ("RESPONSES_API_API_KEY", "AGENTIC_CHAT_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        grader = LLMGrader(api="responses")
+        with pytest.raises(OpenAIError, match="RESPONSES_API_API_KEY"):
+            grader._resolve_api_key()
+        assert LLMGrader.has_credentials(api="responses") is False
+
+    def test_invalid_api_rejected(self):
+        with pytest.raises(ValueError, match="not supported"):
+            LLMGrader(api="bogus")
+
+    def test_dropped_assertion_recovered_by_retry(self, tmp_path):
+        grader, mock_client = self._grader_with_mock(None)
+        mock_client.responses.create.side_effect = [
+            MagicMock(output_text=_judge_payload([{"text": "first", "passed": True, "evidence": "e1"}])),
+            MagicMock(output_text=_judge_payload([{"text": "second", "passed": False, "evidence": "e2"}])),
+        ]
+        output_dir = tmp_path / "with_skill" / "test"
+        output_dir.mkdir(parents=True)
+
+        results = grader.grade(
+            assertions=["first", "second"],
+            agent_output="out",
+            output_dir=output_dir,
+            expected_output="exp",
+        )
+
+        assert [r.text for r in results] == ["first", "second"]
+        assert mock_client.responses.create.call_count == 2
+
+    def test_reply_parsed_from_output_parts(self, tmp_path):
+        part = MagicMock(type="output_text", text=_judge_payload([{"text": "a1", "passed": True, "evidence": "e"}]))
+        mock_response = MagicMock(output_text="", output=[MagicMock(content=[part])])
+        grader, _ = self._grader_with_mock(mock_response)
+        output_dir = tmp_path / "with_skill" / "test"
+        output_dir.mkdir(parents=True)
+
+        results = grader.grade(
+            assertions=["a1"],
+            agent_output="out",
+            output_dir=output_dir,
+            expected_output="exp",
+        )
+
+        assert len(results) == 1
+        assert results[0].passed is True
+
+    def test_code_fenced_reply_parsed(self, tmp_path):
+        payload = _judge_payload([{"text": "a1", "passed": True, "evidence": "e"}])
+        grader, _ = self._grader_with_mock(MagicMock(output_text=f"```json\n{payload}\n```"))
+        output_dir = tmp_path / "with_skill" / "test"
+        output_dir.mkdir(parents=True)
+
+        results = grader.grade(
+            assertions=["a1"],
+            agent_output="out",
+            output_dir=output_dir,
+            expected_output="exp",
+        )
+
+        assert len(results) == 1
+        assert results[0].passed is True
+
+
+class TestGraderSettings:
+    def _settings(self, **overrides):
+        kwargs = {
+            "grader_model": DEFAULT_GRADER_MODEL,
+            "grader_base_url": None,
+            "grader_key_file": None,
+            "grader_openwebui": False,
+        }
+        kwargs.update(overrides)
+        return _grader_settings(**kwargs)
+
+    def test_auto_uses_responses_env(self, monkeypatch):
+        monkeypatch.setenv("RESPONSES_API_BASE_URL", "https://api.meta.ai/v1/responses")
+        monkeypatch.setenv("RESPONSES_API_MODEL", "muse-ember-1.1")
+        monkeypatch.setenv("RESPONSES_API_API_KEY", "resp-key")
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+        settings = self._settings()
+
+        assert settings["api"] == "responses"
+        assert settings["model"] == "muse-ember-1.1"
+        assert settings["base_url"] == "https://api.meta.ai/v1"
+
+    def test_explicit_chat_flag_ignores_responses_env(self, monkeypatch):
+        monkeypatch.setenv("RESPONSES_API_BASE_URL", "https://api.meta.ai/v1/responses")
+        monkeypatch.setenv("RESPONSES_API_MODEL", "muse-ember-1.1")
+
+        settings = self._settings(grader_api="chat-completions")
+
+        assert settings["api"] == "chat-completions"
+        assert settings["model"] == DEFAULT_GRADER_MODEL
+        assert settings["base_url"] is None
+
+    def test_explicit_model_and_base_win_over_env(self, monkeypatch):
+        monkeypatch.setenv("RESPONSES_API_MODEL", "muse-ember-1.1")
+        monkeypatch.setenv("RESPONSES_API_BASE_URL", "https://api.meta.ai/v1/responses")
+
+        settings = self._settings(grader_model="other/model", grader_base_url="https://api.meta.ai/v1/responses")
+
+        assert settings["api"] == "responses"
+        assert settings["model"] == "other/model"
+        assert settings["base_url"] == "https://api.meta.ai/v1"
+
+    def test_agentic_chat_env_fallback(self, monkeypatch):
+        monkeypatch.setenv("AGENTIC_CHAT_BASE_URL", "https://api.meta.ai/v1/responses")
+        monkeypatch.setenv("AGENTIC_CHAT_MODEL", "muse-ember-1.1")
+
+        settings = self._settings()
+
+        assert settings["api"] == "responses"
+        assert settings["model"] == "muse-ember-1.1"
+
+    def test_disabled_model_stays_disabled(self, monkeypatch):
+        monkeypatch.setenv("RESPONSES_API_MODEL", "muse-ember-1.1")
+        monkeypatch.setenv("RESPONSES_API_BASE_URL", "https://api.meta.ai/v1/responses")
+
+        settings = self._settings(grader_model="")
+
+        assert settings["model"] == ""
+
+    def test_openwebui_with_responses_rejected(self):
+        with pytest.raises(typer.Exit):
+            self._settings(grader_openwebui=True, grader_api="responses")
+
+    def test_invalid_api_rejected(self):
+        with pytest.raises(typer.Exit):
+            self._settings(grader_api="bogus")

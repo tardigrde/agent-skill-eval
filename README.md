@@ -54,7 +54,7 @@ cd agent-skill-eval
 uv venv && uv pip install -e ".[dev]"
 ```
 
-You also need the agent CLIs you want to evaluate (`claude`, `codex`, `opencode`) installed and authenticated, and an `OPENROUTER_API_KEY` or `OPENAI_API_KEY` for LLM rubric grading. The Harbor backend installs the agent CLI inside the task container, so the host only needs Docker and the model API key.
+You also need the agent CLIs you want to evaluate (`claude`, `codex`, `opencode`) installed and authenticated, and an `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or Responses API key (`RESPONSES_API_API_KEY`) for LLM rubric grading. The Harbor backend installs the agent CLI inside the task container, so the host only needs Docker and the model API key.
 
 ## Backends
 
@@ -265,6 +265,21 @@ Each assertion is graded by the first matching method:
 2. **LLM rubric** — anything the deterministic grader doesn't recognize goes to an LLM judge with the agent output, expected output, and workspace file listing.
 3. **Skipped** — if no LLM grader is configured (missing API key) or the grader errors, the assertion is marked *skipped* and excluded from the pass rate, never silently failed.
 
+### Grader API shape
+
+The LLM judge runs at temperature 0 and can use either API shape of an OpenAI-compatible endpoint: Chat Completions (the default) or Responses. Select with `--grader-api chat-completions|responses` on `run`, `run-all`, `grade`, and `doctor`. Without the flag, the shape is inferred from the base URL suffix (`.../responses` or `.../chat/completions`), then from the environment below. Explicit `--grader-model` / `--grader-base-url` values always win over environment fallbacks, and the endpoint suffix is stripped before the API call. The effective shape is recorded in `evals_meta.json` (`grader.api`) and in the `run-all` manifest (`grader_api`).
+
+For a Responses-only endpoint such as Meta's, set the env vars and the responses shape is used automatically when no grader flags are given:
+
+```bash
+RESPONSES_API_BASE_URL=https://api.meta.ai/v1/responses
+RESPONSES_API_MODEL=muse-ember-1.1
+RESPONSES_API_API_KEY=<your key>   # Responses mode key; OPENROUTER_API_KEY / OPENAI_API_KEY also work
+agent-skill-eval run ...           # uses the Responses API with the env model and endpoint
+```
+
+The older `AGENTIC_CHAT_BASE_URL` / `AGENTIC_CHAT_MODEL` / `AGENTIC_CHAT_API_KEY` names are accepted as fallback when the `RESPONSES_API_*` names are unset. `--grader-openwebui` stays chat-completions only and cannot be combined with `--grader-api responses`.
+
 ### Recognized deterministic assertion patterns
 
 The deterministic grader matches assertion text against these patterns (case-insensitive):
@@ -340,7 +355,7 @@ agent-skill-eval run \
   [--post-grade-command "python scripts/grade_external.py"] \
   [--post-run-command "python scripts/teardown.py"] \
   [--pricing-config pricing.json] \
-  [--grader-model deepseek/deepseek-v4.1-flash] [--grader-base-url URL] \
+  [--grader-model deepseek/deepseek-v4.1-flash] [--grader-base-url URL] [--grader-api chat-completions|responses] \
   [--harbor-base-image python:3.12-slim] [--harbor-jobs-dir DIR] \
   [--write-baseline baseline.json] [--compare baseline.json] \
   [--source-repo https://github.com/foo/bar.git] \
@@ -806,6 +821,7 @@ How to read it: the **delta rows** are the skill's measured value per agent — 
 
 - `OPENROUTER_API_KEY` / `OPENAI_API_KEY`: API key for LLM rubric grading
 - `OPENAI_BASE_URL`: custom grader endpoint (defaults to OpenRouter)
+- `RESPONSES_API_BASE_URL` / `RESPONSES_API_MODEL` / `RESPONSES_API_API_KEY`: Responses API grader endpoint, model, and key. When `RESPONSES_API_BASE_URL` is set and no grader flags are given, the responses shape is used automatically (see [Grader API shape](#grader-api-shape)). `AGENTIC_CHAT_*` with the same suffixes is accepted as a fallback.
 - `ASE_AGENT_TIMEOUT` / `ASE_AGENT_RETRIES`: harness timeout/retry defaults
 - `ASE_HOOK_TIMEOUT`: lifecycle hook command timeout in seconds (default 600)
 - `ASE_KEEP_WORKSPACE`: keep per-eval workspaces for debugging
