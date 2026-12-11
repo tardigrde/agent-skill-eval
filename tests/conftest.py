@@ -18,6 +18,22 @@ def _init_git_workspace(path: Path) -> None:
     subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=path, capture_output=True, check=True)
 
 
+@pytest.fixture(autouse=True)
+def _clean_grader_responses_env(monkeypatch):
+    # A developer .env (loaded by the CLI at import) must not leak grader
+    # transport selection into tests that assert default grader settings.
+    for name in (
+        "OPENAI_BASE_URL",
+        "RESPONSES_API_BASE_URL",
+        "RESPONSES_API_MODEL",
+        "RESPONSES_API_API_KEY",
+        "AGENTIC_CHAT_BASE_URL",
+        "AGENTIC_CHAT_MODEL",
+        "AGENTIC_CHAT_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def git_workspace(tmp_path):
     _init_git_workspace(tmp_path)

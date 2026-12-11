@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -23,11 +24,17 @@ from agent_skill_eval import __version__  # noqa: E402
 from agent_skill_eval.git_state import repo_provider  # noqa: E402
 from agent_skill_eval.graders import (  # noqa: E402
     DEFAULT_GRADER_MODEL,
+    GRADER_API_CHAT_COMPLETIONS,
+    GRADER_API_RESPONSES,
+    GRADER_APIS,
     OPENWEBUI_GRADER_BASE_URL,
     OPENWEBUI_GRADER_MODEL,
     OPENWEBUI_GRADER_MODELS,
     LLMGrader,
+    _grader_api_key_env_names,
+    _split_grader_base_url,
     grade_assertions,
+    resolve_grader_api,
 )
 from agent_skill_eval.harnesses import HARNESSES, get_cli_version  # noqa: E402
 from agent_skill_eval.hooks import HookError  # noqa: E402
@@ -217,16 +224,46 @@ def _agent_model_manifest(agent_model_map: dict[AgentType, str]) -> dict[str, st
 
 def _grader_settings(
     *,
-    grader_model: str,
+    grader_model: Optional[str],
     grader_base_url: Optional[str],
     grader_key_file: Optional[Path],
     grader_openwebui: bool,
+    grader_api: Optional[str] = None,
 ) -> dict:
-    model = grader_model if isinstance(grader_model, str) else DEFAULT_GRADER_MODEL
+    # None means the flag was absent (the Typer default), so an explicit
+    # '--grader-model <DEFAULT_GRADER_MODEL>' still wins over the env model.
+    # '' disables LLM grading and is never overridden by the environment.
+    model_explicit = isinstance(grader_model, str)
+    model = grader_model if model_explicit else DEFAULT_GRADER_MODEL
     base_url = grader_base_url if isinstance(grader_base_url, str) else None
     key_file = Path(grader_key_file) if isinstance(grader_key_file, (str, Path)) else None
     openwebui = grader_openwebui is True
     allowed_models: tuple[str, ...] | None = None
+
+    if not isinstance(grader_api, str):
+        # Direct calls (tests, library use) pass the Typer OptionInfo default.
+        grader_api = None
+    if grader_api is not None and grader_api not in GRADER_APIS:
+        allowed = " or ".join(repr(a) for a in GRADER_APIS)
+        console.print(f"[red]--grader-api only allows {allowed}; got {grader_api!r}[/red]")
+        raise typer.Exit(1)
+
+    if openwebui:
+        # OpenWebUI is chat-completions only. Ambient env inference must not
+        # break it; only an explicit responses flag or an explicit
+        # /responses base URL conflicts.
+        explicit_base_api = _split_grader_base_url(base_url)[1] if base_url else None
+        if model and (grader_api == GRADER_API_RESPONSES or explicit_base_api == GRADER_API_RESPONSES):
+            console.print(
+                "[red]--grader-openwebui only supports the chat-completions grader API; "
+                "it cannot be combined with the responses grader API[/red]"
+            )
+            raise typer.Exit(1)
+        api = GRADER_API_CHAT_COMPLETIONS
+        if base_url:
+            base_url, _ = resolve_grader_api(None, base_url)
+    else:
+        base_url, api = resolve_grader_api(grader_api, base_url)
 
     if openwebui and model:
         if model == DEFAULT_GRADER_MODEL:
@@ -238,19 +275,28 @@ def _grader_settings(
         base_url = base_url or OPENWEBUI_GRADER_BASE_URL
         key_file = key_file or OPENWEBUI_GRADER_KEY_FILE
 
+    # In responses mode, RESPONSES_API_MODEL (then AGENTIC_CHAT_MODEL)
+    # supplies the model only when --grader-model was not given.
+    if api == GRADER_API_RESPONSES and not openwebui and model and not model_explicit:
+        model = os.environ.get("RESPONSES_API_MODEL") or os.environ.get("AGENTIC_CHAT_MODEL") or model
+
     return {
         "model": model,
         "base_url": base_url,
+        "api": api,
         "key_file": key_file,
         "allowed_models": allowed_models,
         "openwebui": bool(openwebui and model),
     }
 
 
-def _missing_grader_credentials_message(key_file: Optional[Path]) -> str:
+def _missing_grader_credentials_message(
+    key_file: Optional[Path], api: Optional[str] = None, base_url: Optional[str] = None
+) -> str:
     if key_file:
         return f"no readable grader API key file at {key_file}"
-    return "no OPENROUTER_API_KEY or OPENAI_API_KEY set"
+    names = _grader_api_key_env_names(api, base_url)
+    return f"no {' or '.join(names)} set"
 
 
 @app.callback(invoke_without_command=True)
@@ -310,12 +356,17 @@ def run(
     iteration: int = typer.Option(1, "--iteration", "-i", help="Iteration number"),
     concurrency: int = typer.Option(1, "--concurrency", "-c", help="Number of parallel eval runs"),
     baseline: bool = typer.Option(True, "--baseline/--no-baseline", help="Run without-skill baseline"),
-    grader_model: str = typer.Option(DEFAULT_GRADER_MODEL, "--grader-model", help="LLM model for rubric grading"),
+    grader_model: Optional[str] = typer.Option(None, "--grader-model", help="LLM model for rubric grading"),
     grader_base_url: Optional[str] = typer.Option(None, "--grader-base-url", help="Custom API base URL for grader"),
+    grader_api: Optional[str] = typer.Option(
+        None,
+        "--grader-api",
+        help="Grader API shape: chat-completions or responses (auto-detected; see README)",
+    ),
     grader_key_file: Optional[Path] = typer.Option(
         None,
         "--grader-key-file",
-        help="Read the LLM grader API key from this file instead of OPENROUTER_API_KEY/OPENAI_API_KEY",
+        help="Read the LLM grader API key from this file instead of environment variables",
     ),
     grader_openwebui: bool = typer.Option(
         False,
@@ -458,10 +509,11 @@ def run(
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
+        grader_api=grader_api,
     )
 
-    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"]):
-        missing = _missing_grader_credentials_message(grader["key_file"])
+    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]):
+        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
         console.print(
             f"[yellow]Warning: {missing}. Assertions that need LLM rubric grading "
             "will be SKIPPED (not failed).[/yellow]"
@@ -504,6 +556,7 @@ def run(
                     with_baseline=baseline,
                     grader_model=grader["model"],
                     grader_base_url=grader["base_url"],
+                    grader_api=grader["api"],
                     grader_key_file=grader["key_file"],
                     grader_allowed_models=grader["allowed_models"],
                     eval_ids=eval_ids,
@@ -553,6 +606,7 @@ def run(
             with_baseline=baseline,
             grader_model=grader["model"],
             grader_base_url=grader["base_url"],
+            grader_api=grader["api"],
             grader_key_file=grader["key_file"],
             grader_allowed_models=grader["allowed_models"],
             source_repo=source_repo,
@@ -705,12 +759,17 @@ def run_all(
         help="Number of discovered skill suites to run concurrently",
     ),
     baseline: bool = typer.Option(True, "--baseline/--no-baseline", help="Run without-skill baseline"),
-    grader_model: str = typer.Option(DEFAULT_GRADER_MODEL, "--grader-model", help="LLM model for rubric grading"),
+    grader_model: Optional[str] = typer.Option(None, "--grader-model", help="LLM model for rubric grading"),
     grader_base_url: Optional[str] = typer.Option(None, "--grader-base-url", help="Custom API base URL for grader"),
+    grader_api: Optional[str] = typer.Option(
+        None,
+        "--grader-api",
+        help="Grader API shape: chat-completions or responses (auto-detected; see README)",
+    ),
     grader_key_file: Optional[Path] = typer.Option(
         None,
         "--grader-key-file",
-        help="Read the LLM grader API key from this file instead of OPENROUTER_API_KEY/OPENAI_API_KEY",
+        help="Read the LLM grader API key from this file instead of environment variables",
     ),
     grader_openwebui: bool = typer.Option(
         False,
@@ -828,6 +887,7 @@ def run_all(
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
+        grader_api=grader_api,
     )
     budget = _build_budget_config(
         max_input_tokens=max_input_tokens_per_case,
@@ -840,8 +900,8 @@ def run_all(
         action=budget_action,
     )
     pricing = _load_pricing_config(pricing_config)
-    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"]):
-        missing = _missing_grader_credentials_message(grader["key_file"])
+    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]):
+        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
         console.print(
             f"[yellow]Warning: {missing}. Assertions that need LLM rubric grading "
             "will be SKIPPED (not failed).[/yellow]"
@@ -879,6 +939,7 @@ def run_all(
                 "baseline": baseline,
                 "grader_model": grader["model"],
                 "grader_base_url": grader["base_url"],
+                "grader_api": grader["api"],
                 "grader_key_file": str(grader["key_file"]) if grader["key_file"] else None,
                 "grader_openwebui": grader["openwebui"],
                 "plan_only": plan_only,
@@ -930,6 +991,7 @@ def run_all(
         "baseline": baseline,
         "grader_model": grader["model"],
         "grader_base_url": grader["base_url"],
+        "grader_api": grader["api"],
         "grader_key_file": str(grader["key_file"]) if grader["key_file"] else None,
         "grader_openwebui": grader["openwebui"],
         "plan_only": plan_only,
@@ -1056,6 +1118,7 @@ def run_all(
                 with_baseline=baseline,
                 grader_model=grader["model"],
                 grader_base_url=grader["base_url"],
+                grader_api=grader["api"],
                 grader_key_file=grader["key_file"],
                 grader_allowed_models=grader["allowed_models"],
                 source_repo=source_repo,
@@ -1223,16 +1286,21 @@ def doctor(
         "--source-repo",
         help="Source repo URL planned for a run; checks gh for GitHub or glab for GitLab",
     ),
-    grader_model: str = typer.Option(
-        DEFAULT_GRADER_MODEL,
+    grader_model: Optional[str] = typer.Option(
+        None,
         "--grader-model",
         help="LLM grader model planned for a run; pass '' to disable LLM-grader credential checks",
     ),
     grader_base_url: Optional[str] = typer.Option(None, "--grader-base-url", help="Custom API base URL for grader"),
+    grader_api: Optional[str] = typer.Option(
+        None,
+        "--grader-api",
+        help="Grader API shape: chat-completions or responses (auto-detected; see README)",
+    ),
     grader_key_file: Optional[Path] = typer.Option(
         None,
         "--grader-key-file",
-        help="Read the LLM grader API key from this file instead of OPENROUTER_API_KEY/OPENAI_API_KEY",
+        help="Read the LLM grader API key from this file instead of environment variables",
     ),
     grader_openwebui: bool = typer.Option(
         False,
@@ -1311,19 +1379,32 @@ def doctor(
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
+        grader_api=grader_api,
     )
-    grader_has_credentials = LLMGrader.has_credentials(grader["key_file"]) if grader["model"] else False
+    grader_has_credentials = (
+        LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]) if grader["model"] else False
+    )
     if grader["model"] and report and report.llm_assertions and not grader_has_credentials:
-        missing = _missing_grader_credentials_message(grader["key_file"])
+        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
         add_check(
             "llm-grader",
             "fail",
             f"{len(report.llm_assertions)} assertion(s) need LLM grading, but {missing}",
         )
     elif grader["model"] and not grader_has_credentials:
-        add_check("llm-grader", "warn", "No grader API key available; deterministic-only suites can still run")
+        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
+        add_check(
+            "llm-grader",
+            "warn",
+            f"No grader API key available ({missing}); deterministic-only suites can still run",
+        )
     elif grader["model"]:
-        backend = "OpenWebUI" if grader["openwebui"] else "OpenAI-compatible"
+        if grader["openwebui"]:
+            backend = "OpenWebUI"
+        elif grader["api"] == GRADER_API_RESPONSES:
+            backend = "Responses API"
+        else:
+            backend = "OpenAI-compatible"
         add_check("llm-grader", "ok", f"{backend} credentials available for {grader['model']}")
     else:
         add_check("llm-grader", "ok", "disabled by --grader-model ''")
@@ -1597,12 +1678,17 @@ def cleanup(
 @app.command()
 def grade(
     workspace: Path = typer.Option(..., "--workspace", "-w", help="Path to iteration workspace"),
-    grader_model: str = typer.Option(DEFAULT_GRADER_MODEL, "--grader-model", help="LLM model for rubric grading"),
+    grader_model: Optional[str] = typer.Option(None, "--grader-model", help="LLM model for rubric grading"),
     grader_base_url: Optional[str] = typer.Option(None, "--grader-base-url", help="Custom API base URL for grader"),
+    grader_api: Optional[str] = typer.Option(
+        None,
+        "--grader-api",
+        help="Grader API shape: chat-completions or responses (auto-detected; see README)",
+    ),
     grader_key_file: Optional[Path] = typer.Option(
         None,
         "--grader-key-file",
-        help="Read the LLM grader API key from this file instead of OPENROUTER_API_KEY/OPENAI_API_KEY",
+        help="Read the LLM grader API key from this file instead of environment variables",
     ),
     grader_openwebui: bool = typer.Option(
         False,
@@ -1639,11 +1725,19 @@ def grade(
     for eval_case in meta.get("evals", []):
         eval_lookup[str(eval_case["id"])] = eval_case
 
+    if not isinstance(grader_api, str):
+        # No explicit flag: reuse the artifact's recorded shape. Artifacts
+        # from before the field existed were always graded over Chat
+        # Completions, so default to that instead of env inference.
+        recorded_api = (meta.get("grader") or {}).get("api")
+        grader_api = recorded_api if recorded_api in GRADER_APIS else GRADER_API_CHAT_COMPLETIONS
+
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
+        grader_api=grader_api,
     )
     try:
         llm_grader = (
@@ -1652,6 +1746,7 @@ def grade(
                 base_url=grader["base_url"],
                 api_key_file=grader["key_file"],
                 allowed_models=grader["allowed_models"],
+                api=grader["api"],
             )
             if grader["model"]
             else None
@@ -2371,6 +2466,12 @@ def _append_manifest_rerun_context(args: list[str], manifest: dict, agent: str) 
         args.extend(["--grader-model", str(manifest["grader_model"])])
     if manifest.get("grader_base_url"):
         args.extend(["--grader-base-url", str(manifest["grader_base_url"])])
+    if manifest.get("grader_api"):
+        args.extend(["--grader-api", str(manifest["grader_api"])])
+    else:
+        # Pre-field manifests were graded over Chat Completions; pin that
+        # shape instead of letting the current environment infer another.
+        args.extend(["--grader-api", GRADER_API_CHAT_COMPLETIONS])
     if manifest.get("grader_key_file"):
         args.extend(["--grader-key-file", str(manifest["grader_key_file"])])
     if manifest.get("grader_openwebui"):

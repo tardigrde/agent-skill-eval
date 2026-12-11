@@ -19,7 +19,13 @@ from agent_skill_eval import __version__
 from agent_skill_eval.analysis import percentile, safe_eval_dir, wilson_interval
 from agent_skill_eval.fixtures import build_fixture_file_map
 from agent_skill_eval.git_state import capture_git_state, github_repo_slug, repo_project_path, repo_provider
-from agent_skill_eval.graders import DEFAULT_GRADER_MODEL, LLMGrader, grade_assertions, summarize_assertion_results
+from agent_skill_eval.graders import (
+    DEFAULT_GRADER_MODEL,
+    LLMGrader,
+    grade_assertions,
+    resolve_grader_api,
+    summarize_assertion_results,
+)
 from agent_skill_eval.harnesses import HARNESSES, detect_skill_invocation, get_cli_version, get_harness
 from agent_skill_eval.hooks import apply_post_grade_hooks, run_suite_hooks
 from agent_skill_eval.models import (
@@ -73,6 +79,7 @@ class EvalRunner:
         post_grade_commands: Optional[list[str]] = None,
         post_run_commands: Optional[list[str]] = None,
         reasoning_effort: Optional[str] = None,
+        grader_api: Optional[str] = None,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -84,6 +91,8 @@ class EvalRunner:
         self.grader_base_url = grader_base_url
         self.grader_key_file = grader_key_file
         self.grader_allowed_models = grader_allowed_models
+        # Resolve once so the recorded shape is the shape that actually runs.
+        self.grader_base_url, self.grader_api = resolve_grader_api(grader_api, grader_base_url)
         self.agent_models = agent_models or {}
         self.source_repo = source_repo
         self.harness_base_url = harness_base_url
@@ -112,9 +121,10 @@ class EvalRunner:
         self.llm_grader = (
             LLMGrader(
                 model=grader_model,
-                base_url=grader_base_url,
+                base_url=self.grader_base_url,
                 api_key_file=grader_key_file,
                 allowed_models=grader_allowed_models,
+                api=self.grader_api,
             )
             if grader_model
             else None
@@ -307,6 +317,7 @@ class EvalRunner:
             "grader": {
                 "model": self.grader_model,
                 "base_url": self.grader_base_url,
+                "api": self.grader_api,
                 "key_file": str(self.grader_key_file) if self.grader_key_file else None,
                 "allowed_models": list(self.grader_allowed_models) if self.grader_allowed_models else None,
             },
