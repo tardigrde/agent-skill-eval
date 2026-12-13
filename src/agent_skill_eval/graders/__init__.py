@@ -670,6 +670,23 @@ class DeterministicGrader:
             if timing.get("exit_code") not in (None, 0):
                 return self._structured_result(assertion, False, f"Agent exit code was {timing.get('exit_code')}")
 
+        # Strongest evidence: a real test-run summary line ("15 passed in 0.4s",
+        # "1 failed, 2 passed in 0.2s"). Judge by the LAST such summary.
+        # Agent prose after the run ("0 failed (was 8 failed)") has no
+        # "in <seconds>" shape and cannot create a false summary.
+        summaries = [
+            (m.start(), int(m.group(1) or 0), int(m.group(2) or 0), m.group(0))
+            for m in re.finditer(
+                r"(?:(\d+) failed(?:,\s*\d+ passed)?|(\d+) passed) in \d+(?:\.\d+)?s",
+                logs_lower,
+            )
+        ]
+        if summaries:
+            _pos, failed_count, passed_count, summary_text = max(summaries)
+            if failed_count == 0 and passed_count > 0:
+                return self._structured_result(assertion, True, f"Last test run summary: {summary_text.strip()}")
+            return self._structured_result(assertion, False, f"Last test run summary: {summary_text.strip()}")
+
         failure_markers = (" failed", "failure", "traceback", "panic:", "error:")
         pass_markers = (
             " passed",
