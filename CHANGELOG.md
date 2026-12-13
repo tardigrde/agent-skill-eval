@@ -6,6 +6,19 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.17.2 (2026-12-13)
+
+### Bug Fixes
+
+- **grader**: Judge tests_pass by the last test-run summary line
+  ([`e95338a`](https://github.com/tardigrde/agent-skill-eval/commit/e95338ae112e41cb1829c379026b2e4a4ec916cf))
+
+Segmentation by last command occurrence still false-fails when agent prose after the run quotes
+  counts ('0 failed (was 8 failed)'). Prefer real summary lines ('15 passed in 0.4s', '1 failed, 2
+  passed in 0.2s'): the last summary decides, and prose without the 'in <seconds>' shape cannot
+  create a summary. Falls back to the segmented marker logic when no summary line exists.
+
+
 ## v0.17.1 (2026-12-13)
 
 ### Bug Fixes
