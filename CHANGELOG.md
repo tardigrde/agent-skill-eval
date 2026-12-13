@@ -6,6 +6,18 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.17.1 (2026-12-13)
+
+### Bug Fixes
+
+- **grader**: Judge tests_pass on the final test run only
+  ([`369addb`](https://github.com/tardigrde/agent-skill-eval/commit/369addb3674ddb0c50df201850369807d46ae5a6))
+
+Segment combined logs by test-command invocation (or take the tail after the last failure line) so a
+  fail-fix-pass workflow is not failed by the first run's markers. Mixed summaries still fail. The
+  fix-failing-tests suite now sets command=pytest so segmentation applies.
+
+
 ## v0.17.0 (2026-12-13)
 
 ### Features
