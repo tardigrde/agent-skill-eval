@@ -603,6 +603,21 @@ class TestStructuredAssertions:
         )
         assert grading.summary.passed == 1
 
+    def test_tests_pass_ignores_prose_counts_after_real_summary(self, tmp_path):
+        grading = self._tests_pass_grading(
+            tmp_path,
+            "$ pytest -q\n8 failed, 7 passed in 0.3s\n$ pytest -q\n15 passed in 0.4s\n"
+            "**15 passed, 0 failed** (was 8 failed, 7 passed)\n",
+        )
+        assert grading.summary.passed == 1
+
+    def test_tests_pass_last_summary_mixed_fails(self, tmp_path):
+        grading = self._tests_pass_grading(
+            tmp_path,
+            "$ pytest -q\n15 passed in 0.4s\n$ pytest -q\n1 failed, 14 passed in 0.4s\nAll fixed now\n",
+        )
+        assert grading.summary.failed == 1
+
     def test_command_not_ran_ignores_instruction_text_in_structured_command_output(self, tmp_path):
         output_dir = tmp_path / "outputs"
         output_dir.mkdir()
