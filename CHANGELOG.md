@@ -6,6 +6,22 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.17.0 (2026-12-13)
+
+### Features
+
+- **evals**: Fix workspace race, skill baseline, and case contracts
+  ([`35e024c`](https://github.com/tardigrde/agent-skill-eval/commit/35e024c0eb10ccc0ddee0c19e204ee1bc0e98bed))
+
+Unique per-run workspaces (name carried no skill/run discriminator, so parallel suites raced
+  rmtree/git-init on shared paths and lost runs). Installed skills are excluded via
+  .git/info/exclude instead of a baseline commit. New uncommitted_files case field for
+  work-in-progress premises, used by commit-push-pr cases. Example suites redesigned around
+  skill-private contracts with structured assertions. --codex-sandbox flag for run/run-all (recorded
+  in run_meta.json) since the default sandbox blocks .git writes Codex needs for git workflows.
+  Judge/candidate model overlap warning on run/run-all. Docs updated.
+
+
 ## v0.16.2 (2026-12-11)
 
 ### Bug Fixes
