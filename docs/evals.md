@@ -98,7 +98,8 @@ A JSON Schema for this format ships at [`schemas/evals.schema.json`](https://git
 | `id` | int \| str | Unique id within the suite |
 | `prompt` | str | Prompt sent to the agent verbatim |
 | `expected_output` | str | Reference output for LLM rubric grading |
-| `files` | list[str] | Fixture file paths (resolved relative to the evals directory) |
+| `files` | list[str] | Fixture file paths (resolved relative to the evals directory). Copied into the workspace and committed as the baseline |
+| `uncommitted_files` | list[str] | Fixture paths copied in *after* the baseline commit and left uncommitted, for cases whose premise is work already in progress (e.g. a commit-push-pr case starting from changes the user already made). A target may appear in both lists; the uncommitted copy then overwrites the baseline file, leaving a dirty modification |
 | `stage_files` | bool | Deprecated compatibility flag: fixtures are always committed into the workspace baseline before the agent runs, so this no longer changes behavior |
 | `assertions` | list[str \| object] | Prose assertions or structured deterministic assertions to grade against |
 | `should_trigger` | bool | If false, branch/commit/push/PR assertions are inverted (default: true) |

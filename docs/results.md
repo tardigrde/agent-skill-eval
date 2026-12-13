@@ -153,3 +153,5 @@ One sharp edge: the claude CLI prices runs at **Anthropic list prices** regardle
 - `cost_usd_cli`: the CLI's original estimate, kept alongside the reconciled value
 
 Pin full model IDs (`claude-haiku-4-5-20251001`, not `haiku`) to keep reconciliation working.
+
+Token counts are harness-reported and their definitions differ per agent (cached-input accounting, reasoning splits). Compare token medians **within** one agent across arms and iterations; raw cross-agent token comparisons are apples-to-oranges, especially for Codex, whose CLI reports totals without cached separation.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from rich.console import Console
@@ -17,7 +18,10 @@ class WorkspaceManager:
         self.workspaces: list[Path] = []
 
     def create_workspace(self, name: str, fixture_files: dict[str, Path] | None = None) -> Path:
-        workspace = self.base_dir / f"agent-skill-eval-{name}"
+        # Unique suffix per call: parallel suites (and parallel processes
+        # sharing a base dir) must never share a workspace path, or their
+        # rmtree/mkdir/git-init steps race each other.
+        workspace = self.base_dir / f"agent-skill-eval-{name}-{uuid.uuid4().hex[:8]}"
         if workspace.exists():
             shutil.rmtree(workspace)
 
@@ -41,6 +45,42 @@ class WorkspaceManager:
 
         self.workspaces.append(workspace)
         return workspace
+
+    def copy_files(self, workspace: Path, fixture_files: dict[str, Path]) -> None:
+        """Copy fixture files into an existing workspace without committing."""
+        self._copy_fixtures(workspace, fixture_files)
+
+    @staticmethod
+    def exclude_paths(workspace: Path, paths: list[Path]) -> bool:
+        """Exclude paths from git tracking via .git/info/exclude.
+
+        Used for the installed skill: it is eval input, not an agent edit,
+        and excluding it keeps `git status` clean without polluting the
+        baseline history with a skill-install commit (which agents then
+        see as the latest commit and must work around in git workflows).
+        Returns False when the workspace has no .git directory to write to.
+        """
+        exclude_file = workspace / ".git" / "info" / "exclude"
+        if not exclude_file.parent.is_dir():
+            return False
+        existing: set[str] = set()
+        if exclude_file.exists():
+            existing = {line.strip() for line in exclude_file.read_text().splitlines()}
+        new_lines: list[str] = []
+        for path in paths:
+            try:
+                rel = path.relative_to(workspace).as_posix().rstrip("/")
+            except ValueError:
+                continue
+            line = f"/{rel}/" if path.is_dir() else f"/{rel}"
+            if line not in existing:
+                new_lines.append(line)
+                existing.add(line)
+        if new_lines:
+            with exclude_file.open("a", encoding="utf-8") as f:
+                for line in new_lines:
+                    f.write(line + "\n")
+        return True
 
     @staticmethod
     def _copy_fixtures(workspace: Path, fixture_files: dict[str, Path]) -> None:

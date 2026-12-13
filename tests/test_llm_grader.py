@@ -8,7 +8,13 @@ import typer
 from openai import BadRequestError, OpenAIError
 from typer.testing import CliRunner
 
-from agent_skill_eval.cli import _append_manifest_rerun_context, _grader_settings, app
+from agent_skill_eval.cli import (
+    _append_manifest_rerun_context,
+    _grader_candidate_overlap,
+    _grader_settings,
+    _validate_codex_sandbox,
+    app,
+)
 from agent_skill_eval.graders import DEFAULT_GRADER_MODEL, JUDGE_MAX_OUTPUT_TOKENS, OPENWEBUI_GRADER_MODEL, LLMGrader
 
 
@@ -900,3 +906,26 @@ class TestGraderCliAndManifest:
         args: list[str] = []
         _append_manifest_rerun_context(args, {"grader_model": "some/model"}, "opencode")
         assert args[args.index("--grader-api") + 1] == "chat-completions"
+
+    def test_validate_codex_sandbox(self):
+        assert _validate_codex_sandbox("danger-full-access") == "danger-full-access"
+        assert _validate_codex_sandbox(None) is None
+        with pytest.raises(typer.Exit) as excinfo:
+            _validate_codex_sandbox("bogus")
+        assert excinfo.value.exit_code == 1
+
+    def test_grader_candidate_overlap_strips_provider_prefix(self):
+        from agent_skill_eval.models import AgentType
+
+        overlap = _grader_candidate_overlap(
+            "muse-ember-1.1",
+            {AgentType.OPENCODE: "meta/muse-ember-1.1", AgentType.CODEX: "gpt-6-luna"},
+        )
+        assert overlap is not None
+        assert "opencode" in overlap
+
+    def test_grader_candidate_no_overlap_when_models_differ(self):
+        from agent_skill_eval.models import AgentType
+
+        assert _grader_candidate_overlap("muse-ember-1.1", {AgentType.CODEX: "gpt-6-luna"}) is None
+        assert _grader_candidate_overlap("", {AgentType.OPENCODE: "meta/muse-ember-1.1"}) is None

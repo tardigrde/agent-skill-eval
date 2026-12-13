@@ -80,6 +80,7 @@ class EvalRunner:
         post_run_commands: Optional[list[str]] = None,
         reasoning_effort: Optional[str] = None,
         grader_api: Optional[str] = None,
+        codex_sandbox: Optional[str] = None,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -107,6 +108,7 @@ class EvalRunner:
         self.post_grade_commands = post_grade_commands or []
         self.post_run_commands = post_run_commands or []
         self.reasoning_effort = reasoning_effort
+        self.codex_sandbox = codex_sandbox
 
         self.run_id = uuid.uuid4().hex[:8]
         # One version probe per agent for the whole suite; recorded in every
@@ -425,27 +427,37 @@ class EvalRunner:
 
         fixture_files = build_fixture_file_map(self.evals_path.parent, eval_case.files)
 
-        workspace_name = f"{eval_case.id}-{agent_type.value}-{'ws' if with_skill else 'bs'}"
+        workspace_name = f"{self.suite.skill_name}-{eval_case.id}-{agent_type.value}-{'ws' if with_skill else 'bs'}"
         if self.runs > 1:
             workspace_name += f"-r{run_index}"
         workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
+        if eval_case.uncommitted_files:
+            uncommitted_files = build_fixture_file_map(
+                self.evals_path.parent,
+                eval_case.uncommitted_files,
+            )
+            self.workspace_mgr.copy_files(workspace, uncommitted_files)
+            record("uncommitted_fixtures_copied", count=len(uncommitted_files))
+
         if with_skill:
             installed_to = self.skill_installer.install(workspace, agent_type)
-            # The skill is eval input, not an agent edit: commit it into the
-            # baseline so git_clean, file_unchanged and side-effect contracts
-            # only see changes the agent actually made.
-            committed = self.workspace_mgr.commit_paths(
+            # The skill is eval input, not an agent edit: exclude it from git
+            # tracking instead of committing it, so git_clean and
+            # side-effect contracts only see agent changes, and the baseline
+            # history carries no skill-install commit for agents (notably
+            # git-workflow skills) to trip over.
+            excluded = self.workspace_mgr.exclude_paths(
                 workspace,
                 self.skill_installer.install_targets(workspace, agent_type),
-                f"Install skill {self.suite.skill_name}",
             )
             record(
                 "skill_installed",
                 path=str(installed_to),
                 skill_hash=self.skill_hash,
-                baseline_commit=committed,
+                baseline_commit=False,
+                skill_excluded=excluded,
             )
 
         if eval_case.stage_files and fixture_files:
@@ -468,6 +480,7 @@ class EvalRunner:
             max_retries=self.agent_max_retries,
             pricing=self.pricing,
             reasoning_effort=self.reasoning_effort,
+            codex_sandbox=self.codex_sandbox,
         )
 
         prompt = self._build_prompt(eval_case, with_skill)
@@ -550,6 +563,7 @@ class EvalRunner:
             # The value the harness actually applied: None for agents that
             # cannot pass it through (they run on their own local defaults).
             reasoning_effort=(self.reasoning_effort if HARNESSES[agent_type].supports_reasoning_effort else None),
+            codex_sandbox=(self.codex_sandbox if agent_type == AgentType.CODEX else None),
             base_url=self.harness_base_url,
             harness_version=__version__,
             agent_cli_version=self._cli_versions.get(agent_type),

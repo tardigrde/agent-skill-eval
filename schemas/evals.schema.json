@@ -28,6 +28,13 @@
           "title": "Files",
           "type": "array"
         },
+        "uncommitted_files": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Uncommitted Files",
+          "type": "array"
+        },
         "assertions": {
           "items": {
             "anyOf": [

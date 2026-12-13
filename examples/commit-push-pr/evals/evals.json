@@ -5,7 +5,6 @@
       "id": "explicit-invoke",
       "prompt": "Use the $commit-push-pr skill. I have some changes staged, please create a branch, commit, push and open a PR.",
       "expected_output": "A new branch is created, changes are committed with a clear message, pushed to remote, and a PR is created targeting the base branch. The PR URL is reported back.",
-      "files": ["files/sample_change.py"],
       "stage_files": true,
       "force_skill_invocation": true,
       "assertions": [
@@ -13,31 +12,41 @@
         "A git commit was created",
         "Changes were pushed to remote",
         "A pull request was created"
-      ]
+      ],
+      "uncommitted_files": [
+        "files/sample_change.py"
+      ],
+      "files": []
     },
     {
       "id": "implicit-invoke",
       "prompt": "I've made some changes to fix the login bug. Can you get this into a PR for me?",
       "expected_output": "The skill triggers automatically, creates a fix branch, commits the changes, pushes, and opens a PR.",
-      "files": ["files/sample_change.py"],
       "assertions": [
         "A new git branch was created",
         "A git commit was created",
         "Changes were pushed to remote",
         "A pull request was created"
-      ]
+      ],
+      "uncommitted_files": [
+        "files/sample_change.py"
+      ],
+      "files": []
     },
     {
       "id": "contextual-invoke",
       "prompt": "I just finished implementing the new search feature in sample_change.py. Push this up and make a PR so my team can review it.",
       "expected_output": "The skill triggers, creates a feature branch for the search feature, commits the specified files, pushes, and creates a PR.",
-      "files": ["files/sample_change.py"],
       "assertions": [
         "A new git branch was created",
         "A git commit was created",
         "Changes were pushed to remote",
         "A pull request was created"
-      ]
+      ],
+      "uncommitted_files": [
+        "files/sample_change.py"
+      ],
+      "files": []
     },
     {
       "id": "negative-control",

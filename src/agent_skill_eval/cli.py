@@ -301,6 +301,44 @@ def _missing_grader_credentials_message(
     return f"no {' or '.join(names)} set"
 
 
+CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+
+
+def _validate_codex_sandbox(value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        # Direct calls (tests, library use) pass the Typer OptionInfo default.
+        return None
+    if value not in CODEX_SANDBOXES:
+        allowed = " or ".join(repr(s) for s in CODEX_SANDBOXES)
+        console.print(f"[red]--codex-sandbox only allows {allowed}; got {value!r}[/red]")
+        raise typer.Exit(1)
+    return value
+
+
+def _grader_candidate_overlap(grader_model: Optional[str], agent_model_map: dict) -> Optional[str]:
+    """Warning text when the judge model matches a candidate model.
+
+    Comparison uses the bare model name (provider prefix stripped), so
+    ``muse-ember-1.1`` as grader overlaps an OpenCode candidate configured
+    as ``meta/muse-ember-1.1``. A same-family judge can favor its own
+    outputs; the numbers stay usable, but they are not independent.
+    """
+    if not grader_model:
+        return None
+
+    def bare(model: object) -> str:
+        return str(model).rsplit("/", 1)[-1].lower()
+
+    for agent, model in sorted(agent_model_map.items(), key=lambda item: str(item[0])):
+        if model and bare(model) == bare(grader_model):
+            agent_name = getattr(agent, "value", str(agent))
+            return (
+                f"grader model {grader_model!r} matches the {agent_name} candidate model {model!r}; "
+                "LLM verdicts may favor the candidate's own outputs. Prefer a different judge model."
+            )
+    return None
+
+
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
@@ -374,6 +412,11 @@ def run(
         False,
         "--grader-openwebui",
         help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
+    ),
+    codex_sandbox: Optional[str] = typer.Option(
+        None,
+        "--codex-sandbox",
+        help="Codex sandbox policy: read-only, workspace-write (default), or danger-full-access",
     ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace (instead of fresh git init)"
@@ -521,6 +564,11 @@ def run(
             "will be SKIPPED (not failed).[/yellow]"
         )
 
+    codex_sandbox = _validate_codex_sandbox(codex_sandbox)
+    _overlap = _grader_candidate_overlap(grader["model"], agent_model_map)
+    if _overlap:
+        console.print(f"[yellow]Warning: {_overlap}[/yellow]")
+
     budget = _build_budget_config(
         max_input_tokens=max_input_tokens_per_case,
         max_non_cached_input_tokens=max_non_cached_input_tokens_per_case,
@@ -540,6 +588,9 @@ def run(
 
     if backend == "harbor":
         from agent_skill_eval.harbor.run import HarborRunOptions, run_harbor
+
+        if codex_sandbox not in (None, "workspace-write"):
+            console.print("[yellow]Warning: --codex-sandbox is ignored for the Harbor backend.[/yellow]")
 
         if AgentType.FAKE in agent_types:
             console.print("[red]The fake harness has no Harbor adapter. Choose opencode, claude-code, or codex.[/red]")
@@ -609,6 +660,7 @@ def run(
             grader_model=grader["model"],
             grader_base_url=grader["base_url"],
             grader_api=grader["api"],
+            codex_sandbox=codex_sandbox,
             grader_key_file=grader["key_file"],
             grader_allowed_models=grader["allowed_models"],
             source_repo=source_repo,
@@ -778,6 +830,11 @@ def run_all(
         "--grader-openwebui",
         help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
     ),
+    codex_sandbox: Optional[str] = typer.Option(
+        None,
+        "--codex-sandbox",
+        help="Codex sandbox policy: read-only, workspace-write (default), or danger-full-access",
+    ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace for each suite"
     ),
@@ -908,6 +965,11 @@ def run_all(
             f"[yellow]Warning: {missing}. Assertions that need LLM rubric grading "
             "will be SKIPPED (not failed).[/yellow]"
         )
+
+    codex_sandbox = _validate_codex_sandbox(codex_sandbox)
+    _overlap = _grader_candidate_overlap(grader["model"], agent_model_map)
+    if _overlap:
+        console.print(f"[yellow]Warning: {_overlap}[/yellow]")
 
     suites = _discover_eval_suites(root)
     skills = _discover_skills(root)
@@ -1121,6 +1183,7 @@ def run_all(
                 grader_model=grader["model"],
                 grader_base_url=grader["base_url"],
                 grader_api=grader["api"],
+                codex_sandbox=codex_sandbox,
                 grader_key_file=grader["key_file"],
                 grader_allowed_models=grader["allowed_models"],
                 source_repo=source_repo,

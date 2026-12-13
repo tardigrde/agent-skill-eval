@@ -64,6 +64,13 @@ class EvalCase(BaseModel):
     prompt: str
     expected_output: str
     files: list[str] = Field(default_factory=list)
+    # Fixtures copied into the workspace AFTER the baseline commit, left
+    # uncommitted (staged changes stay unstaged; new files stay untracked).
+    # For cases whose premise is pre-existing work in progress, e.g. a
+    # commit-push-pr case that starts from changes the user already made.
+    # The same target may appear in both lists: the uncommitted copy then
+    # overwrites the committed baseline file, leaving a dirty modification.
+    uncommitted_files: list[str] = Field(default_factory=list)
     assertions: list[AssertionSpec] = Field(default_factory=list)
     should_trigger: bool = True
     force_skill_invocation: bool = False
@@ -166,6 +173,9 @@ class RunMeta(BaseModel):
     # agent then uses whatever its own user/default config says, which this
     # harness cannot see.
     reasoning_effort: Optional[str] = None
+    # Sandbox policy passed to the codex harness (--codex-sandbox). None for
+    # non-codex agents and when the harness default applied.
+    codex_sandbox: Optional[str] = None
     # API base URL injected into the agent CLI's environment
     # (--harness-base-url). None = the CLI's own default endpoint.
     base_url: Optional[str] = None

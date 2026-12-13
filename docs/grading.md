@@ -39,6 +39,10 @@ agent-skill-eval run ...           # uses the Responses API with the env model a
 
 `--grader-openwebui` stays chat-completions only. Ambient env vars do not affect it; only an explicit `--grader-api responses` or an explicit `/responses` base URL conflicts with it.
 
+### Judge independence
+
+Prefer a judge model that differs from the candidate model. When the grader model matches a candidate model (provider prefix ignored, so grader `muse-ember-1.1` matches an OpenCode candidate `meta/muse-ember-1.1`), `run` and `run-all` print a warning: a same-family judge may favor its own outputs, which inflates pass rates for both arms and can mask a real skill delta. Deterministic assertions are unaffected. This is a warning, not an error — offline or single-vendor setups may have no alternative.
+
 ### Recognized deterministic assertion patterns
 
 The deterministic grader matches assertion text against these patterns (case-insensitive):

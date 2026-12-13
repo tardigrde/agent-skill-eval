@@ -88,18 +88,23 @@ def load_and_validate_suite(
     fixture_errors = []
     missing_files = []
     for eval_case in suite.evals:
-        for file_path in eval_case.files:
-            reason = unsafe_fixture_path_reason(file_path)
-            if reason:
-                fixture_errors.append(f"eval '{eval_case.id}': {file_path}: {reason}")
-        collisions = fixture_target_collisions(eval_case.files)
-        for target, sources in collisions.items():
-            fixture_errors.append(
-                f"eval '{eval_case.id}': workspace fixture target {target!r} is used by: " + ", ".join(sources)
-            )
-        for file_path in eval_case.files:
-            if not (evals_path.parent / file_path).exists():
-                missing_files.append(f"eval '{eval_case.id}': {file_path}")
+        # files and uncommitted_files are validated the same way. A target
+        # shared across both lists is allowed on purpose (the uncommitted
+        # copy overwrites the committed baseline file); collisions within
+        # either list are errors.
+        for file_paths in (eval_case.files, eval_case.uncommitted_files):
+            for file_path in file_paths:
+                reason = unsafe_fixture_path_reason(file_path)
+                if reason:
+                    fixture_errors.append(f"eval '{eval_case.id}': {file_path}: {reason}")
+            collisions = fixture_target_collisions(file_paths)
+            for target, sources in collisions.items():
+                fixture_errors.append(
+                    f"eval '{eval_case.id}': workspace fixture target {target!r} is used by: " + ", ".join(sources)
+                )
+            for file_path in file_paths:
+                if not (evals_path.parent / file_path).exists():
+                    missing_files.append(f"eval '{eval_case.id}': {file_path}")
     if fixture_errors:
         raise EvalSuiteValidationError("Fixture path problems:\n" + "\n".join(f"  - {m}" for m in fixture_errors))
     if missing_files:

@@ -532,13 +532,17 @@ class CodexHarness(AgentHarness):
     version_command = ["codex", "--version"]
     supports_reasoning_effort = True
 
+    def __init__(self, *args, sandbox: str = "workspace-write", **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.sandbox = sandbox
+
     def build_command(self, prompt: str, output_dir: Path) -> list[str]:
         cmd = [
             "codex",
             "exec",
             "--json",
             "--sandbox",
-            "workspace-write",
+            self.sandbox,
             # Eval workspaces are freshly git-inited dirs codex has never
             # seen; without this codex blocks on its trust prompt.
             "--skip-git-repo-check",
@@ -647,8 +651,12 @@ def get_harness(
     max_retries: Optional[int] = None,
     pricing: Optional[dict[str, dict]] = None,
     reasoning_effort: Optional[str] = None,
+    codex_sandbox: Optional[str] = None,
 ) -> AgentHarness:
     cls = HARNESSES[agent_type]
+    extra: dict = {}
+    if cls is CodexHarness and codex_sandbox:
+        extra["sandbox"] = codex_sandbox
     return cls(
         workspace,
         model,
@@ -657,6 +665,7 @@ def get_harness(
         max_retries=max_retries,
         pricing=pricing,
         reasoning_effort=reasoning_effort,
+        **extra,
     )
 
 
