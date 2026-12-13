@@ -25,6 +25,7 @@ agent-skill-eval run \
   [--post-run-command "python scripts/teardown.py"] \
   [--pricing-config pricing.json] \
   [--grader-model deepseek/deepseek-v4.1-flash] [--grader-base-url URL] [--grader-api chat-completions|responses] \
+  [--codex-sandbox read-only|workspace-write|danger-full-access] \
   [--harbor-base-image python:3.12-slim] [--harbor-jobs-dir DIR] \
   [--write-baseline baseline.json] [--compare baseline.json] \
   [--source-repo https://github.com/foo/bar.git] \

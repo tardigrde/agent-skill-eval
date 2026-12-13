@@ -10,6 +10,7 @@ from agent_skill_eval.harnesses import (
     FakeHarness,
     OpenCodeHarness,
     detect_skill_invocation,
+    get_harness,
 )
 from agent_skill_eval.models import AgentType
 
@@ -226,6 +227,20 @@ class TestCodexHarnessParseOutput:
             "gpt-5.4-mini",
             "fix it",
         ]
+
+    def test_custom_sandbox(self, tmp_path):
+        harness = CodexHarness(tmp_path, sandbox="danger-full-access")
+        cmd = harness.build_command("fix it", tmp_path)
+        assert cmd[cmd.index("--sandbox") + 1] == "danger-full-access"
+
+    def test_get_harness_passes_codex_sandbox_only_to_codex(self, tmp_path):
+        harness = get_harness(AgentType.CODEX, tmp_path, codex_sandbox="read-only")
+        assert isinstance(harness, CodexHarness)
+        cmd = harness.build_command("fix it", tmp_path)
+        assert cmd[cmd.index("--sandbox") + 1] == "read-only"
+
+        other = get_harness(AgentType.OPENCODE, tmp_path, codex_sandbox="read-only")
+        assert isinstance(other, OpenCodeHarness)
 
 
 class TestFakeHarness:

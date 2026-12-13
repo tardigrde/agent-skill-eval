@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from agent_skill_eval.validation import EvalSuiteValidationError, load_and_validate_suite
 from agent_skill_eval.workspace import WorkspaceManager
 
 
@@ -80,6 +83,70 @@ class TestCreateWorkspace:
     def test_tracks_workspaces(self, manager):
         ws = manager.create_workspace("test-ws")
         assert ws in manager.workspaces
+
+    def test_same_name_workspaces_are_unique_under_threads(self, manager):
+        """Parallel suites must never share a workspace path.
+
+        Regression: workspace names carried no skill/run discriminator, so
+        concurrent suites rmtree'd and git-init'd each other's directories.
+        """
+
+        def create(_index):
+            return manager.create_workspace("explicit-invoke-opencode-ws")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            created = list(pool.map(create, range(8)))
+
+        assert len(set(created)) == len(created)
+        for ws in created:
+            assert (ws / ".git").exists()
+
+    def test_exclude_paths_hides_skill_from_git_status(self, manager):
+        ws = manager.create_workspace("test-ws")
+        skill_dir = ws / ".fake" / "skills" / "demo"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: demo\ndescription: d\n---\nbody")
+
+        assert manager.exclude_paths(ws, [skill_dir])
+
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=ws, capture_output=True, text=True, check=True)
+        assert status.stdout.strip() == ""
+        log = subprocess.run(["git", "log", "--oneline"], cwd=ws, capture_output=True, text=True, check=True)
+        assert "Install skill" not in log.stdout
+
+    def test_copy_files_leaves_uncommitted_changes(self, manager, tmp_path):
+        fixture = tmp_path / "feature.py"
+        fixture.write_text("new feature")
+        ws = manager.create_workspace("test-ws")
+        manager.copy_files(ws, {"feature.py": fixture})
+
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=ws, capture_output=True, text=True, check=True)
+        assert "feature.py" in status.stdout
+        tracked = subprocess.run(["git", "ls-files"], cwd=ws, capture_output=True, text=True, check=True)
+        assert "feature.py" not in tracked.stdout.splitlines()
+
+
+class TestUncommittedFixtureValidation:
+    def test_missing_uncommitted_fixture_fails_validation(self, tmp_path):
+        evals_dir = tmp_path / "evals"
+        evals_dir.mkdir()
+        (evals_dir / "evals.json").write_text(
+            json.dumps(
+                {
+                    "skill_name": "demo",
+                    "evals": [
+                        {
+                            "id": "case-1",
+                            "prompt": "ship it",
+                            "expected_output": "done",
+                            "uncommitted_files": ["files/missing.py"],
+                        }
+                    ],
+                }
+            )
+        )
+        with pytest.raises(EvalSuiteValidationError, match="missing.py"):
+            load_and_validate_suite(evals_dir / "evals.json")
 
 
 class TestCleanup:
