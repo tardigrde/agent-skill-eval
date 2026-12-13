@@ -565,6 +565,44 @@ class TestStructuredAssertions:
         )
         assert grading.summary.passed == 1
 
+    def _tests_pass_grading(self, tmp_path, log_text, command="pytest"):
+        output_dir = tmp_path / "outputs"
+        output_dir.mkdir()
+        (output_dir / "stdout.log").write_text(log_text)
+        return grade_assertions(
+            [StructuredAssertion(type="tests_pass", command=command)],
+            agent_output="",
+            output_dir=output_dir,
+            expected_output="",
+            workspace=tmp_path,
+        )
+
+    def test_tests_pass_judges_only_the_final_run(self, tmp_path):
+        grading = self._tests_pass_grading(
+            tmp_path,
+            "$ pytest -q\n1 failed, 2 passed in 0.2s\n$ pytest -q\n3 passed in 0.2s\n",
+        )
+        assert grading.summary.passed == 1
+
+    def test_tests_pass_fails_when_final_run_fails(self, tmp_path):
+        grading = self._tests_pass_grading(
+            tmp_path,
+            "$ pytest -q\n3 passed in 0.2s\n$ pytest -q\n1 failed, 2 passed in 0.2s\n",
+        )
+        assert grading.summary.failed == 1
+
+    def test_tests_pass_mixed_summary_line_fails(self, tmp_path):
+        grading = self._tests_pass_grading(tmp_path, "$ pytest -q\n1 failed, 2 passed in 0.2s\n")
+        assert grading.summary.failed == 1
+
+    def test_tests_pass_without_command_uses_tail_after_last_failure(self, tmp_path):
+        grading = self._tests_pass_grading(
+            tmp_path,
+            "some error: initial failure\n3 passed in 0.2s\n",
+            command=None,
+        )
+        assert grading.summary.passed == 1
+
     def test_command_not_ran_ignores_instruction_text_in_structured_command_output(self, tmp_path):
         output_dir = tmp_path / "outputs"
         output_dir.mkdir()

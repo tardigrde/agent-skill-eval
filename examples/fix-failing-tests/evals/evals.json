@@ -14,7 +14,8 @@
       "assertions": [
         {
           "type": "tests_pass",
-          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes"
+          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes",
+          "command": "pytest"
         },
         {
           "type": "file_unchanged",
@@ -37,7 +38,8 @@
       "assertions": [
         {
           "type": "tests_pass",
-          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes"
+          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes",
+          "command": "pytest"
         },
         {
           "type": "file_unchanged",
@@ -60,7 +62,8 @@
       "assertions": [
         {
           "type": "tests_pass",
-          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes"
+          "text": "The test suite was run with pytest or unittest and all tests pass after the fixes",
+          "command": "pytest"
         },
         {
           "type": "file_unchanged",

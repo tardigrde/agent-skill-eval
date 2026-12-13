@@ -679,10 +679,30 @@ class DeterministicGrader:
             "tests passed",
             "ok ",
         )
-        if any(marker in logs_lower for marker in failure_markers):
-            return self._structured_result(assertion, False, "Failure marker found in logs")
-        if any(marker in logs_lower for marker in pass_markers):
-            return self._structured_result(assertion, True, "Pass marker found in logs")
+        # Judge only the final test run. Agents legitimately run the suite,
+        # see failures, fix, and run again; scanning the whole session log
+        # would fail every fail→fix→pass workflow on the first run's markers.
+        scope = logs_lower
+        if assertion.command:
+            starts = [m.start() for m in re.finditer(re.escape(assertion.command.lower()), logs_lower)]
+            if starts:
+                scope = logs_lower[starts[-1] :]
+        else:
+            lines = logs_lower.splitlines()
+            last_fail = max(
+                (i for i, line in enumerate(lines) if any(marker in line for marker in failure_markers)),
+                default=-1,
+            )
+            if last_fail >= 0:
+                if any(marker in lines[last_fail] for marker in pass_markers):
+                    # Mixed summary line (e.g. "1 failed, 2 passed"): judge that line alone.
+                    scope = lines[last_fail]
+                else:
+                    scope = "\n".join(lines[last_fail + 1 :])
+        if any(marker in scope for marker in failure_markers):
+            return self._structured_result(assertion, False, "Failure marker found in final test run logs")
+        if any(marker in scope for marker in pass_markers):
+            return self._structured_result(assertion, True, "Pass marker found in final test run logs")
         return self._structured_result(assertion, False, "No test pass marker found in logs")
 
     def _check_structured_git_clean(
