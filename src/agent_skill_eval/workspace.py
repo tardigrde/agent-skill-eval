@@ -97,26 +97,62 @@ class WorkspaceManager:
         if not resolved.is_relative_to(root):
             raise ValueError(f"Refusing to write outside the workspace: {dest} resolves to {resolved}")
 
+    @staticmethod
+    def _reject_git_target(rel_path: str) -> None:
+        # A fixture must never write into .git (hooks there would execute
+        # during the baseline commit below).
+        if ".git" in Path(rel_path).parts:
+            raise ValueError(f"Refusing fixture target inside .git: {rel_path!r}")
+
     @classmethod
     def _copy_fixtures(cls, workspace: Path, fixture_files: dict[str, Path]) -> None:
         for rel_path, src_path in fixture_files.items():
+            cls._reject_git_target(rel_path)
             dest = workspace / rel_path
             cls._assert_dest_within(workspace, dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             cls._assert_dest_within(workspace, dest)
             if src_path.is_dir():
-                # Check every mirrored destination before copytree writes
+                # Check every mirrored destination (following source dir
+                # symlinks with a cycle guard) before copytree writes
                 # through any pre-existing symlinked components.
-                for src_item in src_path.rglob("*"):
-                    rel = src_item.relative_to(src_path)
+                for rel in cls._mirror_relpaths(src_path):
+                    cls._reject_git_target(rel.as_posix())
                     cls._assert_dest_within(workspace, dest / rel)
                 shutil.copytree(src_path, dest, dirs_exist_ok=True)
             else:
                 shutil.copy2(src_path, dest)
 
     @staticmethod
+    def _mirror_relpaths(src_dir: Path) -> list[Path]:
+        rels: list[Path] = []
+
+        def visit(logical_dir: Path, rel_dir: Path, ancestors: frozenset[Path]) -> None:
+            try:
+                entries = sorted(logical_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                return
+            for entry in entries:
+                rel = rel_dir / entry.name
+                rels.append(rel)
+                try:
+                    if entry.is_dir():
+                        resolved = entry.resolve(strict=False)
+                        if resolved not in ancestors:
+                            visit(entry, rel, ancestors | {resolved})
+                except OSError:
+                    continue
+
+        visit(src_dir, Path("."), frozenset({src_dir.resolve(strict=False)}))
+        return [r for r in rels if r.as_posix() != "."]
+
+    @staticmethod
     def _commit_all(workspace: Path, message: str, allow_empty: bool = False) -> bool:
-        subprocess.run(["git", "add", "-A"], cwd=workspace, capture_output=True, check=True)
+        # Baseline commits run host-side on a tree that may contain planted
+        # .git/config or hooks: use safe env (hooks/fsmonitor disabled).
+        # Identity still comes from the repo-local config set at init/clone.
+        env = safe_git_env(workspace)
+        subprocess.run(["git", "add", "-A"], cwd=workspace, capture_output=True, check=True, env=env)
         if not allow_empty:
             staged = subprocess.run(
                 ["git", "diff", "--cached", "--quiet"],
@@ -130,7 +166,7 @@ class WorkspaceManager:
         commit_args = ["git", "commit", "-m", message]
         if allow_empty:
             commit_args.append("--allow-empty")
-        subprocess.run(commit_args, cwd=workspace, capture_output=True, check=True)
+        subprocess.run(commit_args, cwd=workspace, capture_output=True, check=True, env=env)
         return True
 
     def commit_paths(self, workspace: Path, paths: list[Path], message: str) -> bool:
@@ -141,11 +177,13 @@ class WorkspaceManager:
         """
         if not paths:
             return False
+        env = safe_git_env(workspace)
         subprocess.run(
             ["git", "add", "-A", "--", *(str(path) for path in paths)],
             cwd=workspace,
             capture_output=True,
             check=True,
+            env=env,
         )
         staged = subprocess.run(
             ["git", "diff", "--cached", "--quiet"],
@@ -156,10 +194,12 @@ class WorkspaceManager:
         )
         if staged.returncode == 0:
             return False
-        subprocess.run(["git", "commit", "-m", message], cwd=workspace, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", message], cwd=workspace, capture_output=True, check=True, env=env)
         return True
 
     def _clone_repo(self, workspace: Path) -> None:
+        if self.source_repo and self.source_repo.strip().startswith("-"):
+            raise ValueError("Refusing a source repo that starts with '-' (would parse as a git option).")
         if self.source_repo and self.source_repo.strip().lower().startswith("ext::"):
             raise ValueError("Refusing to clone a source repo with the ext:: transport.")
         # Keep global config (credential helpers, rewrites) for clone/push,

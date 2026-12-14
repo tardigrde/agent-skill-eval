@@ -1267,36 +1267,67 @@ def _is_responses_vendor_base(base_url: str | None) -> bool:
         env_normalized, _ = _split_grader_base_url(os.environ.get(env_name))
         if normalized and env_normalized and normalized == env_normalized:
             return True
-    host = urlparse(normalized or "").hostname or ""
+    host = (urlparse(normalized or "").hostname or "").lower().rstrip(".")
     return host == "api.meta.ai" or host.endswith(".api.meta.ai")
 
 
 def _is_loopback_host(hostname: str | None) -> bool:
     if not hostname:
         return False
-    host = hostname.lower()
+    host = hostname.lower().rstrip(".")
     if host in {"localhost", "::1"} or host.endswith(".localhost"):
         return True
     try:
         return ipaddress.ip_address(host) in ipaddress.ip_network("127.0.0.0/8")
     except ValueError:
-        return False
+        pass
+    # Shorthand IPv4 forms some stacks accept (127.1 for 127.0.0.1).
+    return bool(re.fullmatch(r"127(?:\.\d{1,3}){1,3}", host))
 
 
 def validate_base_url(base_url: str | None, *, allow_insecure: bool = False, what: str = "base URL") -> None:
-    """Require https for credential-bearing URLs, except on loopback.
+    """Whitelist credential-bearing URLs: https, or http on loopback only.
 
     Local LiteLLM/Ollama/OpenWebUI endpoints stay usable over http; any
-    other http URL needs the explicit ``--allow-insecure-base-url`` opt-in.
+    other scheme/host (schemeless, ``ws://``, non-loopback http) needs the
+    explicit ``--allow-insecure-base-url`` opt-in.
     """
     if not base_url or allow_insecure:
         return
-    parsed = urlparse(base_url)
-    if parsed.scheme.lower() == "http" and not _is_loopback_host(parsed.hostname):
-        raise ValueError(
-            f"Refusing to send credentials over insecure http {what} {base_url!r}; "
-            "use https, a loopback URL, or pass --allow-insecure-base-url"
-        )
+    parsed = urlparse(base_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return
+    if scheme == "http" and _is_loopback_host(parsed.hostname):
+        return
+    raise ValueError(
+        f"Refusing to send credentials over insecure {what} {base_url!r}; "
+        "use https, a loopback URL, or pass --allow-insecure-base-url"
+    )
+
+
+DEFAULT_GRADER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+def _effective_grader_base_url(base_url: str | None = None, api: str | None = None) -> str | None:
+    """The base the client will actually use, including the OpenRouter default.
+
+    Key resolution must pin against this effective host — including when
+    no base was configured at all (the default endpoint is OpenRouter,
+    so an OpenAI key must never be resolved for it).
+    """
+    if base_url:
+        return base_url
+    if api == GRADER_API_RESPONSES:
+        responses_base = _responses_env_base_url()
+        if responses_base:
+            return responses_base
+    env_base = os.environ.get("OPENAI_BASE_URL")
+    if env_base:
+        return env_base
+    if api == GRADER_API_RESPONSES:
+        return None
+    return DEFAULT_GRADER_BASE_URL
 
 
 def _grader_api_key_env_names(api: str | None, base_url: str | None = None) -> tuple[str, ...]:
@@ -1312,7 +1343,7 @@ def _grader_api_key_env_names(api: str | None, base_url: str | None = None) -> t
     """
     if api == GRADER_API_RESPONSES and _is_responses_vendor_base(base_url):
         return _RESPONSES_ENV_API_KEYS
-    host = urlparse(base_url).hostname.lower() if base_url else ""
+    host = urlparse(base_url).hostname.lower().rstrip(".") if base_url else ""
     if host == "openrouter.ai":
         return ("OPENROUTER_API_KEY",)
     if host == "api.openai.com":
@@ -1386,9 +1417,7 @@ class LLMGrader:
                 return bool(Path(api_key_file).read_text(encoding="utf-8").strip())
             except OSError:
                 return False
-        effective_base = base_url
-        if not effective_base and api == GRADER_API_RESPONSES:
-            effective_base = _responses_env_base_url()
+        effective_base = _effective_grader_base_url(base_url, api)
         return any(os.environ.get(name) for name in _grader_api_key_env_names(api, effective_base))
 
     def _resolve_api_key(self) -> str:
@@ -1401,7 +1430,7 @@ class LLMGrader:
                 raise OpenAIError(f"Grader API key file is empty: {self.api_key_file}")
             return api_key
 
-        effective_base = self.base_url or os.environ.get("OPENAI_BASE_URL")
+        effective_base = _effective_grader_base_url(self.base_url, self.api)
         env_keys = _grader_api_key_env_names(self.api, effective_base)
         for name in env_keys:
             api_key = os.environ.get(name)
@@ -1418,7 +1447,7 @@ class LLMGrader:
             )
         if self._client is None:
             api_key = self._resolve_api_key()
-            effective_base = self.base_url or os.environ.get("OPENAI_BASE_URL") or "https://openrouter.ai/api/v1"
+            effective_base = _effective_grader_base_url(self.base_url, self.api) or DEFAULT_GRADER_BASE_URL
             validate_base_url(effective_base, allow_insecure=self.allow_insecure_base_url, what="grader base URL")
             base_url, _ = _split_grader_base_url(effective_base)
             self._client = OpenAI(
@@ -1586,7 +1615,10 @@ class LLMGrader:
         nonce = secrets.token_hex(8)
 
         def _sanitize_untrusted(text: str) -> str:
-            return re.sub(r"</?\s*untrusted[^>\n]*>", "", text, flags=re.IGNORECASE)
+            # Strip forged delimiter lookalikes (closed, malformed, or
+            # unclosed fragments), bounded so an unclosed "<untrusted"
+            # cannot eat the rest of the block.
+            return re.sub(r"</?\s*untrusted\b[^>]{0,40}>?", "", text, flags=re.IGNORECASE)
 
         clean_output = _sanitize_untrusted(agent_output)
         clean_listing = _sanitize_untrusted(file_listing)

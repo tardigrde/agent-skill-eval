@@ -35,9 +35,17 @@ _TERMINAL_ESCAPE_RE = re.compile(
 )
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
 def strip_terminal_escapes(text: str) -> str:
-    """Remove ANSI CSI/OSC escape sequences from a log line."""
-    return _TERMINAL_ESCAPE_RE.sub("", text)
+    """Remove ANSI CSI/OSC escapes and remaining C0/C1 control characters.
+
+    Tab and newline survive; everything else control-like (CR, BEL,
+    backspace, lone ESC, C1 CSI) is dropped so persisted logs cannot
+    smuggle terminal control sequences into later `print` calls.
+    """
+    return _CONTROL_CHARS_RE.sub("", _TERMINAL_ESCAPE_RE.sub("", text))
 
 
 def _iter_strings(value: object) -> list[str]:
@@ -182,6 +190,8 @@ class AgentHarness(ABC):
         reasoning_effort: Optional[str] = None,
         allow_insecure_base_url: bool = False,
     ):
+        if isinstance(base_url, str):
+            base_url = base_url.strip() or None
         if base_url:
             from agent_skill_eval.graders import validate_base_url
 
@@ -189,6 +199,16 @@ class AgentHarness(ABC):
         self.workspace = workspace
         self.model = model
         self.base_url = base_url
+        # An inherited env URL for this harness is just as credential-bearing
+        # as the explicit parameter; validate the effective value too.
+        if self.base_url_env and not base_url:
+            from agent_skill_eval.graders import validate_base_url
+
+            inherited = os.environ.get(self.base_url_env)
+            if inherited:
+                validate_base_url(
+                    inherited, allow_insecure=allow_insecure_base_url, what=f"harness {self.base_url_env}"
+                )
         self.allow_insecure_base_url = allow_insecure_base_url
         # Only meaningful when supports_reasoning_effort; callers should
         # treat the effective value as None for harnesses that ignore it.
@@ -648,9 +668,9 @@ class FakeHarness(AgentHarness):
         timing.non_cached_input_tokens = self.non_cached_input_tokens(timing)
 
         with open(output_dir / "stdout.log", "w", encoding="utf-8") as f:
-            f.write(stdout)
+            f.write(strip_terminal_escapes(stdout))
         with open(output_dir / "stderr.log", "w", encoding="utf-8") as f:
-            f.write(stderr)
+            f.write(strip_terminal_escapes(stderr))
 
         return final_output, timing, stdout, stderr
 

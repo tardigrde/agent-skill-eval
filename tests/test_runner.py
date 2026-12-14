@@ -205,7 +205,20 @@ class TestCleanupScope:
             _cleanup_manifest(manifest, source_repo=manifest.source_repo)
 
         assert ["gh", "pr", "close", "123", "--repo", "foo/bar"] in calls
-        assert ["git", "push", "https://github.com/foo/bar.git", "--delete", "feature/eval-1"] in calls
+        # Cleanup push disables repo-executable config/ext transports.
+        assert [
+            "git",
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+            "push",
+            "https://github.com/foo/bar.git",
+            "--delete",
+            "feature/eval-1",
+        ] in calls
         # Must NOT call "pr list" with --state open (the old broad cleanup)
         assert not any("pr" in c and "list" in c and "open" in c for c in calls)
 
@@ -233,6 +246,12 @@ class TestCleanupScope:
         assert ["glab", "mr", "close", "42", "-R", "acme/platform/plugins/skill-eval-fixtures"] in calls
         assert [
             "git",
+            "-c",
+            "core.fsmonitor=",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
             "push",
             "git@gitlab.example.com:acme/platform/plugins/skill-eval-fixtures.git",
             "--delete",

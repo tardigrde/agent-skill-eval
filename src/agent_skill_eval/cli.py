@@ -24,7 +24,7 @@ from rich.table import Table
 load_dotenv()
 
 from agent_skill_eval import __version__  # noqa: E402
-from agent_skill_eval.git_state import repo_provider  # noqa: E402
+from agent_skill_eval.git_state import repo_provider, safe_git_env  # noqa: E402
 from agent_skill_eval.graders import (  # noqa: E402
     DEFAULT_GRADER_MODEL,
     GRADER_API_CHAT_COMPLETIONS,
@@ -40,7 +40,7 @@ from agent_skill_eval.graders import (  # noqa: E402
     resolve_grader_api,
     validate_base_url,
 )
-from agent_skill_eval.harnesses import HARNESSES, get_cli_version  # noqa: E402
+from agent_skill_eval.harnesses import HARNESSES, get_cli_version, strip_terminal_escapes  # noqa: E402
 from agent_skill_eval.hooks import HookError  # noqa: E402
 from agent_skill_eval.models import SIDE_EFFECT_LEVELS, AgentType, BudgetConfig, CleanupManifest  # noqa: E402
 from agent_skill_eval.runner import EvalRunner  # noqa: E402
@@ -176,6 +176,7 @@ def _changed_paths_since(root: Path, base_ref: str) -> list[str]:
         capture_output=True,
         text=True,
         check=False,
+        env=safe_git_env(root),
     )
     if result.returncode != 0:
         raise EvalSuiteValidationError(result.stderr.strip() or f"git diff failed for base ref {base_ref!r}")
@@ -667,6 +668,8 @@ def run(
                     budget=budget,
                     pricing=pricing,
                     source_repo=source_repo,
+                    allow_external_skill_links=allow_external_skill_links,
+                    allow_insecure_base_url=allow_insecure_base_url,
                 )
             )
         except HookError as e:
@@ -801,6 +804,11 @@ def export_harbor(
         f"Choices: {', '.join(SIDE_EFFECT_LEVELS)}",
     ),
     force: bool = typer.Option(False, "--force", help="Replace a non-empty output directory"),
+    allow_external_skill_links: bool = typer.Option(
+        False,
+        "--allow-external-skill-links",
+        help="Allow skill files that are symlinks to locations outside the skill directory",
+    ),
 ) -> None:
     """Export an eval suite as a directory of Harbor tasks."""
     from agent_skill_eval.harbor.export import export_suite
@@ -816,6 +824,7 @@ def export_harbor(
             eval_ids=eval_ids,
             side_effect_levels=side_effect_levels,
             force=force,
+            allow_external_skill_links=allow_external_skill_links,
         )
     except (ValueError, FileNotFoundError) as e:
         console.print(f"[red]{e}[/red]")
@@ -1386,12 +1395,21 @@ def _auth_probe_command(agent_type: AgentType) -> Optional[list[str]]:
 def _run_auth_probe(probe: list[str]) -> tuple[str, str]:
     try:
         result = subprocess.run(
-            probe, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False
+            probe,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
         )
     except (subprocess.SubprocessError, OSError) as e:
         return "warn", f"could not probe auth via {' '.join(probe)} ({type(e).__name__}); verify login manually"
     first = (result.stdout or result.stderr or "").strip().splitlines()
-    detail = first[0].strip()[:120] if first else ""
+    # CLI output is untrusted here: strip escapes/markup before it reaches
+    # the Rich table (and keep it to one short line).
+    detail = markup_escape(strip_terminal_escapes(first[0].strip()))[:120] if first else ""
     if result.returncode == 0:
         return "ok", f"auth probe passed: {detail or 'no output'}"
     return "warn", f"auth probe failed ({detail or 'non-zero exit'}); first run may fail authentication"
@@ -1482,21 +1500,20 @@ def doctor(
             continue
         version = get_cli_version(agent_type)
         if version:
-            add_check(f"agent:{agent_type.value}", "ok", version)
+            add_check(f"agent:{agent_type.value}", "ok", markup_escape(version))
+            # Best-effort auth probe (only when the binary runs): --version
+            # proves it exists, not that the first paid call will
+            # authenticate. Probe failures are warnings, never failures.
+            probe = _auth_probe_command(agent_type)
+            if probe is not None:
+                probe_status, probe_detail = _run_auth_probe(probe)
+                add_check(f"agent:{agent_type.value}:auth", probe_status, probe_detail)
         else:
             add_check(
                 f"agent:{agent_type.value}",
                 "fail",
                 f"Could not run {' '.join(command)}; install/authenticate the CLI before running evals",
             )
-        # Best-effort auth probe: --version proves the binary exists, not
-        # that the first paid call will authenticate. Probe failures are
-        # warnings, never failures (probe commands differ across CLI
-        # versions and some need a TTY).
-        probe = _auth_probe_command(agent_type)
-        if probe is not None:
-            probe_status, probe_detail = _run_auth_probe(probe)
-            add_check(f"agent:{agent_type.value}:auth", probe_status, probe_detail)
 
     if skill is not None:
         try:
@@ -1525,7 +1542,7 @@ def doctor(
                     "ok",
                     f"symlinks={counts['symlinks']} executables={counts['executables']} binaries={counts['binaries']}",
                 )
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError) as e:
             add_check("skill", "fail", str(e))
     else:
         add_check("skill", "warn", "No --skill supplied; skipped skill metadata checks")
@@ -1745,8 +1762,30 @@ def _cleanup_manifest(manifest: CleanupManifest, source_repo: Optional[str]) -> 
             console.print(f"  [yellow]Merge request cleanup is only supported for GitLab: !{mr_number}[/yellow]")
 
     for branch in manifest.remote_branches:
+        if (
+            not source_repo
+            or source_repo.strip().startswith("-")
+            or source_repo.strip().lower().startswith("ext::")
+            or branch.startswith("-")
+        ):
+            console.print(f"  [yellow]Skipping unsafe cleanup push for branch {branch!r}[/yellow]")
+            continue
+        # Keep global config (credentials) but disable repo-executable
+        # config and ext transports per-command, as for clone.
         result = subprocess.run(
-            ["git", "push", source_repo, "--delete", branch],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.ext.allow=never",
+                "push",
+                source_repo,
+                "--delete",
+                branch,
+            ],
             capture_output=True,
             text=True,
         )
@@ -2540,7 +2579,7 @@ def _print_eval_details(iter_dir: Path, show_evidence: bool, markdown: bool, fai
                         status = "SKIPPED" if result.get("skipped") else "FAIL"
                         detail = f"[{status}] {result.get('text')} — {result.get('evidence')}"
                         if markdown:
-                            print(f"  - {detail}")
+                            print(f"  - {strip_terminal_escapes(detail)}")
                         else:
                             style = "yellow" if result.get("skipped") else "red"
                             # Evidence is agent-controlled text; escape it so
@@ -3309,7 +3348,15 @@ def _portfolio_rows(root: Path, workspace: Optional[Path]) -> list[dict]:
     )
     for pair in pairs:
         skill_dir = root / pair["skill_dir"]
-        skill_size = SkillInstaller(skill_dir).size_metrics() if (skill_dir / "SKILL.md").exists() else None
+        skill_size = None
+        skill_size_error = None
+        if (skill_dir / "SKILL.md").exists():
+            try:
+                skill_size = SkillInstaller(skill_dir).size_metrics()
+            except (ValueError, OSError) as e:
+                # e.g. a skill file linking outside the skill root: report
+                # it on the row instead of crashing the portfolio listing.
+                skill_size_error = str(e)
         row = {
             **pair,
             "eval_status": "missing" if not pair.get("evals_path") else "unknown",
@@ -3321,6 +3368,7 @@ def _portfolio_rows(root: Path, workspace: Optional[Path]) -> list[dict]:
             "strict_warnings": [],
             "validation_error": None,
             "skill_size": skill_size,
+            "skill_size_error": skill_size_error,
             "latest_run": _latest_portfolio_run(workspace, pair.get("skill")) if workspace else None,
             "pass_rates": {},
         }
@@ -3864,6 +3912,20 @@ def validate_all(
             continue
 
         strict_warnings = list(report.strict_warnings)
+        skill_audit = None
+        skill_dir = root / pair["skill_dir"] if pair.get("skill_dir") else None
+        if skill_dir is not None and (skill_dir / "SKILL.md").exists():
+            try:
+                skill_audit = SkillInstaller(skill_dir).audit_counts()
+            except (ValueError, OSError) as e:
+                skill_audit = {"error": str(e)}
+                strict_warnings.append(f"skill audit failed: {e}")
+            else:
+                if skill_audit["external_links"]:
+                    strict_warnings.append(
+                        f"{skill_audit['external_links']} skill file(s) link outside the skill directory; "
+                        "runs will refuse them unless --allow-external-skill-links is passed"
+                    )
         strict_failed = strict and bool(strict_warnings)
         if strict_failed:
             failures += 1
@@ -3880,6 +3942,7 @@ def validate_all(
                 "llm_assertions": len(report.llm_assertions),
                 "side_effect_counts": report.side_effect_counts,
                 "strict_warnings": strict_warnings,
+                "skill_audit": skill_audit,
                 "pair": pair,
             }
         )
@@ -3887,6 +3950,8 @@ def validate_all(
             f"{level}={count}" for level, count in sorted(report.side_effect_counts.items()) if count
         )
         detail = side_effects or "-"
+        if skill_audit and "external_links" in skill_audit and skill_audit["external_links"]:
+            detail = f"{detail}; skill links outside root: {skill_audit['external_links']}"
         if strict_warnings:
             detail = f"{detail}; strict: {'; '.join(strict_warnings)}"
         table.add_row(

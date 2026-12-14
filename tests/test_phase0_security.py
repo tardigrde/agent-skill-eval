@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -35,11 +34,17 @@ class TestSafeGitEnv:
         env = safe_git_env()
         for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_SSH_COMMAND"):
             assert name not in env
-        assert env["GIT_CONFIG_KEY_0"] == "core.fsmonitor" or env.get("GIT_CONFIG_KEY_0") != "/tmp/evil"
-        # Our own overrides are present and well-formed.
+        # Our own overrides replace any inherited GIT_CONFIG_KEY_* wholly.
         count = int(env["GIT_CONFIG_COUNT"])
         keys = [env[f"GIT_CONFIG_KEY_{i}"] for i in range(count)]
-        assert "core.fsmonitor" in keys
+        assert keys == [
+            "core.fsmonitor",
+            "core.hooksPath",
+            "core.pager",
+            "diff.external",
+            "core.sshCommand",
+            "protocol.ext.allow",
+        ]
         assert all("/tmp/evil" not in env.get(f"GIT_CONFIG_VALUE_{i}", "") for i in range(count))
 
 
@@ -78,6 +83,73 @@ class TestSkillLinks:
             SkillInstaller(skill).install(ws, AgentType.FAKE)
 
 
+class TestNestedIgnoredAndLinkDirs:
+    def test_nested_ignored_external_link_not_installed(self, tmp_path):
+        # B1 regression: scripts/evals/leak -> outside secret must be
+        # neither hashed as content nor installed (ignored at any depth).
+        skill = _make_skill(tmp_path)
+        scripts = skill / "scripts" / "evals"
+        scripts.mkdir(parents=True)
+        outside = tmp_path / "secret.txt"
+        outside.write_text("secret")
+        (scripts / "leak.txt").symlink_to(outside)
+        (skill / "scripts" / "run.py").write_text("print('ok')\n")
+        installer = SkillInstaller(skill)
+        installer.content_hash()  # must not raise for the pruned path
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        installed = installer.install(ws, AgentType.FAKE)
+        assert (installed / "scripts" / "run.py").exists()
+        assert not (installed / "scripts" / "evals" / "leak.txt").exists()
+
+    def test_internal_symlinked_dir_installed_and_audited(self, tmp_path):
+        skill = _make_skill(tmp_path)
+        shared = skill / "shared"
+        shared.mkdir()
+        (shared / "data.txt").write_text("data")
+        (skill / "linkdir").symlink_to(shared, target_is_directory=True)
+        installer = SkillInstaller(skill)
+        counts = installer.audit_counts()
+        assert counts["symlinks"] >= 1
+        assert counts["external_links"] == 0
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        installed = installer.install(ws, AgentType.FAKE)
+        assert (installed / "linkdir" / "data.txt").read_text() == "data"
+
+    def test_external_symlinked_dir_rejected(self, tmp_path):
+        skill = _make_skill(tmp_path)
+        outside_dir = tmp_path / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "x.txt").write_text("x")
+        (skill / "linkdir").symlink_to(outside_dir, target_is_directory=True)
+        with pytest.raises(ValueError, match="outside the skill root"):
+            SkillInstaller(skill).content_hash()
+
+
+class TestFixtureSourceEscape:
+    def test_fixture_symlink_outside_evals_root_rejected(self, tmp_path):
+        from agent_skill_eval.fixtures import build_fixture_file_map
+
+        evals_dir = tmp_path / "evals"
+        files_dir = evals_dir / "files"
+        files_dir.mkdir(parents=True)
+        outside = tmp_path / "host-secret.txt"
+        outside.write_text("secret")
+        (files_dir / "leak.txt").symlink_to(outside)
+        with pytest.raises(ValueError, match="outside the evals directory"):
+            build_fixture_file_map(evals_dir, ["files/leak.txt"])
+
+    def test_git_target_rejected(self, tmp_path):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        src = tmp_path / "hook"
+        src.write_text("#!/bin/sh\n")
+        manager = WorkspaceManager(tmp_path)
+        with pytest.raises(ValueError, match=r"inside \.git"):
+            manager.copy_files(ws, {".git/hooks/pre-commit": src})
+
+
 class TestFixtureDestEscape:
     def test_symlinked_dest_dir_rejected(self, tmp_path):
         ws = tmp_path / "ws"
@@ -97,6 +169,16 @@ class TestKeyPinning:
         assert _grader_api_key_env_names("chat-completions", "https://openrouter.ai/api/v1") == ("OPENROUTER_API_KEY",)
         assert _grader_api_key_env_names("chat-completions", "https://api.openai.com/v1") == ("OPENAI_API_KEY",)
 
+    def test_default_endpoint_pinned_to_openrouter(self, monkeypatch):
+        # B3 regression: no base configured -> default OpenRouter endpoint,
+        # so only OPENROUTER_API_KEY counts as a credential.
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", "oa-only")
+        assert LLMGrader.has_credentials() is False
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        assert LLMGrader.has_credentials() is True
+
     def test_lookalike_hosts_not_pinned(self):
         for url in (
             "https://openai.com.evil.test/v1",
@@ -110,11 +192,17 @@ class TestHttpsOrLoopback:
     def test_matrix(self):
         validate_base_url("https://api.example.com/v1")
         validate_base_url("http://localhost:8080/api")
+        validate_base_url("http://localhost.:8080/api")
         validate_base_url("http://127.0.0.1:11434/v1")
+        validate_base_url("http://127.1:11434/v1")
         validate_base_url("http://[::1]:11434/v1")
+        validate_base_url(" http://127.0.0.1:11434/v1 ")
         validate_base_url("http://litellm.internal:4000/v1", allow_insecure=True)
         with pytest.raises(ValueError, match="allow-insecure-base-url"):
             validate_base_url("http://litellm.internal:4000/v1")
+        for bad in ("api.example.com/v1", "//api.example.com/v1", "ws://api.example.com/v1", "http://0.0.0.0:11434/v1"):
+            with pytest.raises(ValueError, match="allow-insecure-base-url"):
+                validate_base_url(bad)
         with pytest.raises(ValueError):
             LLMGrader(model="m", base_url="http://api.example.com/v1")
 
@@ -148,6 +236,12 @@ class TestJudgeNonce:
         close_tags = re.findall(r"</untrusted-([0-9a-f]+)-agent-output>", prompt)
         assert close_tags == [tags[0]]
 
+        # A second call uses a fresh nonce (output predates each call).
+        captured.clear()
+        grader._grade_attempt(["something happened"], "again", "ok", "listing", "contents")
+        second = re.findall(r"<untrusted-([0-9a-f]+)-agent-output>", captured["messages"][1]["content"])
+        assert second and second[0] != tags[0]
+
 
 class TestCodexSandboxCiGate:
     def test_refused_in_ci_without_override(self, monkeypatch):
@@ -164,6 +258,12 @@ class TestCodexSandboxCiGate:
     def test_allowed_outside_ci(self, monkeypatch):
         monkeypatch.delenv("CI", raising=False)
         monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        assert _validate_codex_sandbox("danger-full-access") == "danger-full-access"
+
+    def test_ci_false_values_do_not_trigger(self, monkeypatch):
+        monkeypatch.setenv("CI", "false")
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        monkeypatch.delenv("ASE_ALLOW_CODEX_DANGER_SANDBOX", raising=False)
         assert _validate_codex_sandbox("danger-full-access") == "danger-full-access"
 
 
@@ -218,4 +318,3 @@ def test_live_external_native_warning(tmp_path):
     assert result.exit_code == 0, result.output
     assert "live-external" in result.output
     assert "Harbor" in result.output
-    assert os.pathsep  # keep os import used in environments without it

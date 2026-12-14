@@ -35,7 +35,14 @@ def safe_git_env(workspace: Path | None = None) -> dict[str, str]:
                 "GIT_PREFIX",
                 "GIT_SSH",
                 "GIT_SSH_COMMAND",
+                "GIT_SSH_VARIANT",
                 "GIT_ASKPASS",
+                "GIT_PAGER",
+                "PAGER",
+                "GIT_EXTERNAL_DIFF",
+                "GIT_TEMPLATE_DIR",
+                "GIT_EXEC_PATH",
+                "SSH_ASKPASS",
             }
             or name.startswith("GIT_CONFIG_KEY_")
             or name.startswith("GIT_CONFIG_VALUE_")
