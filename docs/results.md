@@ -129,6 +129,14 @@ agent-skill-eval compare --workspace <skill-workspace> 1 2
 ```
 
 Side-by-side pass rates of two iterations, per configuration, with pass-rate, time, and token deltas — the feedback loop for iterating on a SKILL.md.
+## Paired per-case deltas
+
+`benchmark.json` also carries a `paired` block per agent: for each eval case, the with-skill and without-skill pass rates (and full-pass fractions) over that case's runs, plus equal-case-weight means of the per-case deltas — split by trigger class (positive cases vs negative controls, never subtracted from each other) and by grading method (deterministic vs LLM), with an errors-as-fail sensitivity variant next to the errors-excluded headline. Reports show the delta block first, including the paired case-mean and win/loss/tie counts when available.
+
+Below 20 paired cases no confidence interval is emitted (`inferential_enabled: false`): at that size an interval would only restate the observed range. At 20+ cases a case-resample bootstrap interval (`case_bootstrap`) for the positive-case mean delta is recorded. Headline paired means cover positive cases only; negative-control deltas are reported under `by_trigger_class` and never pooled in. Absolute with-skill pass rate measures case easiness, not skill usefulness — read the paired delta. Run-all manifests from before explicit plan counts fall back to completed runs in the Planned column.
+
+`benchmark.json` provenance fields record the `backend` (`native`/`harbor`), the effective `grader_model`, and `judge_overlap` (whether the grader model matches a candidate model). Per-run `run_meta.json` records `backend`, `model_source`, `started_at` (UTC), and the pricing-config hash when one was supplied. Old artifacts without these fields remain readable; missing means legacy defaults.
+
 ## Cost reporting
 
 `timing.json` records `cost_usd` per run, taken from the agent CLI itself (claude: `total_cost_usd`, opencode: per-step `cost`). When no cost is available, `cost_usd` is `null` — **unavailable, not $0.00** — and reports/`benchmark.json` show `n/a` instead of a misleading zero. Cost stats are computed only over the runs that reported a cost (`cost_runs` in `benchmark.json`, `runs_with_cost` in `summary.json`).

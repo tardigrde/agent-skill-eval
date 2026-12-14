@@ -281,6 +281,9 @@ def import_job(
     """Import one Harbor job and write the native per-run artifacts."""
     results: dict[str, dict[str, Any]] = {}
     counters: dict[tuple[str, str, bool], int] = {}
+    # Manifest is the should_trigger source for early errors (before the
+    # verifier case definition loads); negative cases stay negative.
+    trigger_by_case = {case.case_id: bool(case.should_trigger) for case in manifest.cases}
     trial_dirs = sorted(
         (path for path in job_dir.iterdir() if path.is_dir() and (path / "result.json").is_file()),
         key=lambda path: (str(_json(path / "result.json").get("started_at") or ""), path.name),
@@ -316,23 +319,32 @@ def import_job(
             timing.budget_reason = "; ".join(budget_violations)
         error = _sanity_error(result)
         run_key = f"{case_id}-{agent}-{'with' if with_skill else 'without'}-r{run_index}"
+        identity = {
+            "eval_id": case_id,
+            "agent": agent,
+            "with_skill": with_skill,
+            "run_index": run_index,
+            "should_trigger": trigger_by_case.get(case_id, True),
+        }
         if error:
-            results[run_key] = {"error": error}
+            results[run_key] = {**identity, "error": error}
             continue
 
         details = _json(trial_dir / "verifier" / "reward-details.json")
         if not details:
-            results[run_key] = {"error": "Verifier result is missing (reward-details.json)"}
+            results[run_key] = {**identity, "error": "Verifier result is missing (reward-details.json)"}
             continue
         case = details.get("case") or {}
         if not case:
             fallback = Path(manifest.out_dir) / "tasks" / task_dir_name / "tests" / "case.json"
             case = _json(fallback)
         if not case:
-            results[run_key] = {"error": "Verifier did not record the case definition"}
+            results[run_key] = {**identity, "error": "Verifier did not record the case definition"}
             continue
+        identity["should_trigger"] = bool(case.get("should_trigger", True))
+        identity["eval_id"] = case.get("case_id", case_id)
         if details.get("case_id") and str(details["case_id"]) != str(case.get("case_id")):
-            results[run_key] = {"error": "Verifier case_id does not match the exported case"}
+            results[run_key] = {**identity, "error": "Verifier case_id does not match the exported case"}
             continue
         workdir = str(case.get("workdir") or manifest.workdir)
         workspace = _artifact_workspace(trial_dir, workdir)
@@ -391,7 +403,7 @@ def import_job(
 
         missing = sorted(set(range(len(case.get("assertions") or []))) - set(by_index))
         if missing:
-            results[run_key] = {"error": f"Verifier did not report assertion(s): {missing}"}
+            results[run_key] = {**identity, "error": f"Verifier did not report assertion(s): {missing}"}
             continue
 
         ordered = [by_index[index] for index in sorted(by_index)]
@@ -443,6 +455,9 @@ def import_job(
             skill_invoked=triggered,
             skill_invocation_evidence=trigger_evidence,
             tags=tags,
+            backend="harbor",
+            model_source=("explicit" if model else "unknown"),
+            started_at=result.get("started_at") if isinstance(result.get("started_at"), str) else None,
         )
 
         with open(config_dir / "run_meta.json", "w", encoding="utf-8") as handle:

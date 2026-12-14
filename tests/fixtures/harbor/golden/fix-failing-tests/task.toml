@@ -9,7 +9,7 @@ authors = [{ name = "agent-skill-eval" }]
 
 [metadata.skill_eval]
 case_id = "implicit-invoke"
-tags = ["correctness"]
+tags = ["correctness", "skill_effect"]
 should_trigger = true
 force_skill_invocation = false
 side_effect_level = "local-only"

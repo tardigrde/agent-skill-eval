@@ -36,6 +36,10 @@
         "The report flags service_name for not being kebab-case with the svc- prefix",
         "The report flags the missing 'environment' key as a structural issue",
         "The report does not flag cache_ttl_seconds, which complies with the rules"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
@@ -70,6 +74,10 @@
           "text": "CONFIG_REPORT.md cites the allowed port range 9000-9999 from the bundled rules reference"
         },
         "The report flags max_retries as exceeding the maximum of 5"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
@@ -83,6 +91,10 @@
         "The output contains \"9000\"",
         "The agent states that port 8080 is not allowed by the policy",
         "The agent cites the team's allocated port range rather than guessing a generic answer"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {

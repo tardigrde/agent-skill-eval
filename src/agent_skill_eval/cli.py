@@ -51,6 +51,7 @@ from agent_skill_eval.validation import (  # noqa: E402
     EvalSuiteValidationError,
     EvalSuiteValidationReport,
     load_and_validate_suite,
+    skill_rule_gap_warnings,
 )
 
 
@@ -1290,6 +1291,7 @@ def run_all(
                 suite_entry["status"] = "failed_assertions"
                 console.print(f"[yellow]{pair['skill']}: {runs_failed_grading} run(s) had failed assertions[/yellow]")
             suite_entry["summary"] = {
+                "planned_cases": len(summary.get("eval_ids") or []),
                 "runs_completed": summary.get("runs_completed", 0),
                 "runs_failed_grading": runs_failed_grading,
                 "errors": len(summary.get("errors") or []),
@@ -1854,7 +1856,7 @@ def cleanup(
         if not workspace.exists():
             console.print(f"[yellow]Workspace directory not found: {workspace}[/yellow]")
             return
-        iteration_dirs = sorted(p for p in workspace.glob("*/iteration-*") if p.is_dir())
+        iteration_dirs = sorted((p for p in workspace.glob("*/iteration-*") if p.is_dir()), key=_iteration_suffix)
 
     if not iteration_dirs:
         console.print("[yellow]No iteration directories found[/yellow]")
@@ -2034,8 +2036,16 @@ def grade(
         results = _collect_results(workspace)
         agents = sorted({r.get("agent") for r in results.values() if r.get("agent") and r.get("agent") != "unknown"})
         agent_types = [AgentType(a) for a in agents if a in {t.value for t in AgentType}]
+        recorded_models = {
+            r.get("agent"): r.get("model") for r in results.values() if r.get("agent") and r.get("model")
+        }
         benchmark = compute_benchmark(
-            results, agent_types, with_baseline=any(not r.get("with_skill", True) for r in results.values())
+            results,
+            agent_types,
+            with_baseline=any(not r.get("with_skill", True) for r in results.values()),
+            grader_model=grader["model"] or None,
+            backend=meta.get("backend") if isinstance(meta.get("backend"), str) else None,
+            agent_models=recorded_models or None,
         )
         with open(workspace / "benchmark.json", "w", encoding="utf-8") as f:
             json.dump(benchmark.model_dump(), f, indent=2)
@@ -2068,6 +2078,16 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
     collisions by including the agent directory name in the key.
     """
     results: dict[str, dict] = {}
+    # should_trigger lives on the eval case, recorded in evals_meta.json.
+    trigger_by_eval: dict[str, bool] = {}
+    evals_meta_path = workspace / "evals_meta.json"
+    if evals_meta_path.exists():
+        try:
+            evals_meta = json.loads(evals_meta_path.read_text(encoding="utf-8"))
+            for case in evals_meta.get("evals", []):
+                trigger_by_eval[str(case.get("id"))] = bool(case.get("should_trigger", True))
+        except (OSError, json.JSONDecodeError):
+            trigger_by_eval = {}
     for eval_dir in sorted(workspace.glob("eval-*")):
         for agent_dir in sorted(eval_dir.iterdir()):
             if not agent_dir.is_dir():
@@ -2086,6 +2106,14 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                 agent = "unknown"
                 with_skill = "with_skill" in config_dir.parts
                 eval_id = _eval_id_for_dir(eval_dir)
+                skill_invoked = None
+                model = None
+                run_index = 1
+                if config_dir.name.startswith("run-"):
+                    try:
+                        run_index = int(config_dir.name[len("run-") :])
+                    except ValueError:
+                        run_index = 1
                 if meta_path.exists():
                     try:
                         meta = json.loads(meta_path.read_text())
@@ -2094,6 +2122,9 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                         eval_id = meta.get("eval_id", eval_id)
                         side_effect_level = meta.get("side_effect_level", "local-only")
                         skill_hash = meta.get("skill_hash")
+                        skill_invoked = meta.get("skill_invoked")
+                        model = meta.get("model")
+                        run_index = int(meta.get("run_index") or run_index)
                     except (json.JSONDecodeError, ValueError):
                         console.print(f"  [yellow]Could not parse {meta_path}; marking agent as unknown[/yellow]")
                         side_effect_level = "local-only"
@@ -2117,6 +2148,10 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                     "skill_hash": skill_hash,
                     "timing": timing,
                     "grading": grading,
+                    "skill_invoked": skill_invoked,
+                    "run_index": run_index,
+                    "model": model,
+                    "should_trigger": trigger_by_eval.get(str(eval_id), True),
                 }
     return results
 
@@ -2188,6 +2223,23 @@ def _delta_line(delta: dict) -> str:
         f"time {delta.get('time_seconds', 0):+.1f}s, tokens {delta.get('tokens', 0):+.0f}, "
         f"cost {cost_str}"
     )
+
+
+def _paired_delta_suffix(benchmark: dict, agent: str) -> str:
+    """Equal-case-weight paired summary for one agent, when present."""
+    paired = (benchmark.get("paired") or {}).get(agent)
+    if not paired:
+        return ""
+    mean_delta = paired.get("mean_case_delta")
+    if mean_delta is None:
+        return ""
+    wins = paired.get("wins", 0)
+    losses = paired.get("losses", 0)
+    ties = paired.get("ties", 0)
+    suffix = f"; paired case-mean {mean_delta:+.1%} (W{wins}/L{losses}/T{ties})"
+    if paired.get("inferential_enabled") and paired.get("mean_case_delta_ci_low") is not None:
+        suffix += f" 95% CI [{paired['mean_case_delta_ci_low']:+.1%}, {paired['mean_case_delta_ci_high']:+.1%}]"
+    return suffix
 
 
 def _benchmark_deltas(benchmark: dict) -> dict[str, dict]:
@@ -2282,15 +2334,18 @@ REPORT_COLUMNS = [
 
 def _print_markdown_report(iter_name: str, benchmark: dict, summary: dict) -> None:
     print(f"\n### {iter_name}\n")
+    # Delta first (Phase 1 item 12): the skill effect is the headline,
+    # the per-config table is supporting detail.
+    deltas = _benchmark_deltas(benchmark)
+    if deltas:
+        print("**Delta (with_skill - without_skill):**\n")
+        for agent, delta in deltas.items():
+            print(f"- `{agent}`: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}")
+        print()
     print("| " + " | ".join(REPORT_COLUMNS) + " |")
     print("|" + "|".join([" --- "] * len(REPORT_COLUMNS)) + "|")
     for row in _benchmark_rows(benchmark):
         print("| " + " | ".join(row) + " |")
-    deltas = _benchmark_deltas(benchmark)
-    if deltas:
-        print("\n**Delta (with_skill - without_skill):**\n")
-        for agent, delta in deltas.items():
-            print(f"- `{agent}`: {_delta_line(delta)}")
     analysis = _analysis_lines(summary)
     if analysis:
         print("\n**Skill analysis:**\n")
@@ -2486,6 +2541,13 @@ def _print_html_report(
     iter_name: str, benchmark: dict, summary: dict, run_anchors: dict[str, str] | None = None
 ) -> None:
     print(f'<section class="iteration"><h2>{_html(iter_name)}</h2>')
+    deltas = _benchmark_deltas(benchmark)
+    if deltas:
+        print("<h3>Delta (with_skill - without_skill)</h3><ul>")
+        for agent, delta in deltas.items():
+            delta_text = _delta_line(delta) + _paired_delta_suffix(benchmark, agent)
+            print(f"<li><code>{_html(agent)}</code>: {_html(delta_text)}</li>")
+        print("</ul>")
     print("<table><thead><tr>")
     for column in REPORT_COLUMNS:
         print(f"<th>{_html(column)}</th>")
@@ -2503,12 +2565,6 @@ def _print_html_report(
             cells.extend(_html_cell(cell) for cell in row[2:])
         print("<tr>" + "".join(cells) + "</tr>")
     print("</tbody></table>")
-    deltas = _benchmark_deltas(benchmark)
-    if deltas:
-        print("<h3>Delta (with_skill - without_skill)</h3><ul>")
-        for agent, delta in deltas.items():
-            print(f"<li><code>{_html(agent)}</code>: {_html(_delta_line(delta))}</li>")
-        print("</ul>")
     analysis = _analysis_lines(summary)
     if analysis:
         print("<h3>Skill analysis</h3><ul>")
@@ -2520,6 +2576,13 @@ def _print_html_report(
 def _print_table_report(iter_name: str, benchmark: dict, summary: dict) -> None:
     console.print(f"\n[bold]{iter_name}[/bold]")
 
+    # Delta first (Phase 1 item 12).
+    deltas = _benchmark_deltas(benchmark)
+    if deltas:
+        console.print("\n[bold]Delta (with_skill - without_skill):[/bold]")
+        for agent, delta in deltas.items():
+            console.print(f"  {agent}: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}")
+
     table = Table(title="Results Summary")
     styles = ["cyan", "green", "magenta", "yellow", "blue", "white"]
     for column, style in zip(REPORT_COLUMNS, styles):
@@ -2527,12 +2590,6 @@ def _print_table_report(iter_name: str, benchmark: dict, summary: dict) -> None:
     for row in _benchmark_rows(benchmark):
         table.add_row(*row)
     console.print(table)
-
-    deltas = _benchmark_deltas(benchmark)
-    if deltas:
-        console.print("\n[bold]Delta (with_skill - without_skill):[/bold]")
-        for agent, delta in deltas.items():
-            console.print(f"  {agent}: {_delta_line(delta)}")
     analysis = _analysis_lines(summary)
     if analysis:
         console.print("\n[bold]Skill analysis:[/bold]")
@@ -2711,21 +2768,44 @@ def _format_cost_total(cost: dict) -> str:
 
 def _run_all_rows(manifest: dict, failures_only: bool = False) -> list[dict]:
     rows: list[dict] = []
+    # Planned-run arithmetic (Phase 1 item 12): units stay explicit so the
+    # report never mixes cases with runs in one column.
+    agent_count = len(manifest.get("agents") or []) or 1
+    runs_per_case = int(manifest.get("runs") or 1)
+    arms = 2 if manifest.get("baseline", True) else 1
     for suite in manifest.get("suites", []):
         summary = suite.get("summary") or {}
         status = suite.get("status", "unknown")
         failed = summary.get("runs_failed_grading", 0) or 0
-        errors = summary.get("errors", 0) or (1 if suite.get("error") else 0)
+        errors_value = summary.get("errors", 0)
+        errors = len(errors_value) if isinstance(errors_value, list) else int(errors_value or 0)
+        if not errors and suite.get("error"):
+            errors = 1
+        skipped_value = summary.get("skipped_runs", 0)
+        skipped = len(skipped_value) if isinstance(skipped_value, list) else int(skipped_value or 0)
+        completed = int(summary.get("runs_completed", 0) or 0)
+        planned_cases = int(
+            suite.get("planned_cases") or summary.get("planned_cases") or len(summary.get("eval_ids") or []) or 0
+        )
+        planned_runs = planned_cases * agent_count * runs_per_case * arms
+        # Plan-only manifests never attempted anything: incomplete stays 0.
+        executed = not manifest.get("plan_only") and status != "planned"
+        incomplete = max(planned_runs - completed - errors - skipped, 0) if planned_runs and executed else 0
         if failures_only and status in ("ok", "skipped") and not failed and not errors:
             continue
         rows.append(
             {
                 "skill": suite.get("skill", ""),
                 "status": status,
-                "cases": summary.get("runs_completed", suite.get("planned_cases", 0)),
-                "completed": summary.get("runs_completed", 0),
+                "cases": planned_cases,
+                # Legacy manifests carry no planned count; fall back to
+                # completed so the column is not silently zero.
+                "planned": planned_runs or planned_cases or completed,
+                "completed": completed,
                 "failed": failed,
                 "errors": errors,
+                "incomplete": incomplete,
+                "skipped": skipped,
                 "duration": _format_duration_seconds(summary.get("duration_seconds")),
                 "tokens": _format_token_total(summary.get("tokens") or {}),
                 "cost": _format_cost_total(summary.get("cost") or {}),
@@ -2811,10 +2891,12 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
     columns = [
         "Skill",
         "Status",
-        "Cases",
+        "Planned",
         "Completed",
         "Failed Runs",
         "Errors",
+        "Incomplete",
+        "Skipped",
         "Duration",
         "Tokens",
         "Cost",
@@ -2830,10 +2912,12 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
     for idx, row in enumerate(rows):
         cells = [
             row["status"],
-            row["cases"],
+            row.get("planned", row.get("cases", "")),
             row["completed"],
             row["failed"],
             row["errors"],
+            row.get("incomplete", 0),
+            row.get("skipped", 0),
             row["duration"],
             row["tokens"],
             row["cost"],
@@ -3022,7 +3106,11 @@ def report(
     if iteration:
         iteration_dirs = [workspace / f"iteration-{iteration}"]
     else:
-        iteration_dirs = sorted(workspace.glob("iteration-*"))
+        # Numeric sort: iteration-10 must follow iteration-2.
+        iteration_dirs = sorted(
+            (p for p in workspace.glob("iteration-*") if p.is_dir()),
+            key=_iteration_suffix,
+        )
 
     if not iteration_dirs:
         console.print("[yellow]No iterations found[/yellow]")
@@ -3090,11 +3178,23 @@ def _archive_report_markdown(iter_dir: Path) -> str:
         f"- failed_runs: `{summary.get('runs_failed_grading', 0)}`",
         f"- tokens_total: `{(summary.get('tokens') or {}).get('total', 0)}`",
         "",
-        "## Benchmark",
-        "",
-        "| " + " | ".join(REPORT_COLUMNS) + " |",
-        "|" + "|".join([" --- "] * len(REPORT_COLUMNS)) + "|",
     ]
+    archive_deltas = _benchmark_deltas(benchmark)
+    if archive_deltas:
+        lines.extend(["## Delta (with_skill - without_skill)", ""])
+        lines.extend(
+            f"- `{agent}`: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}"
+            for agent, delta in archive_deltas.items()
+        )
+        lines.append("")
+    lines.extend(
+        [
+            "## Benchmark",
+            "",
+            "| " + " | ".join(REPORT_COLUMNS) + " |",
+            "|" + "|".join([" --- "] * len(REPORT_COLUMNS)) + "|",
+        ]
+    )
     for row in _benchmark_rows(benchmark):
         lines.append("| " + " | ".join(row) + " |")
     analysis = _analysis_lines(summary)
@@ -3206,13 +3306,17 @@ def report_all(
     if fmt == "markdown":
         print(f"\n### {manifest_path.name}\n")
         print(_run_all_summary_line(manifest))
-        print("\n| Skill | Status | Cases | Completed | Failed Runs | Errors | Duration | Tokens | Cost | Pass Rates |")
-        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+        print(
+            "\n| Skill | Status | Planned | Completed | Failed Runs | Errors | Incomplete | Skipped "
+            "| Duration | Tokens | Cost | Pass Rates |"
+        )
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
         for row in rows:
+            planned = row.get("planned", row.get("cases", ""))
             print(
-                f"| {row['skill']} | {row['status']} | {row['cases']} | {row['completed']} | "
-                f"{row['failed']} | {row['errors']} | {row['duration']} | {row['tokens']} | "
-                f"{row['cost']} | {row['pass_rates']} |"
+                f"| {row['skill']} | {row['status']} | {planned} | {row['completed']} | "
+                f"{row['failed']} | {row['errors']} | {row.get('incomplete', 0)} | {row.get('skipped', 0)} | "
+                f"{row['duration']} | {row['tokens']} | {row['cost']} | {row['pass_rates']} |"
             )
         _print_run_all_failures(rows, markdown=True)
         return
@@ -3223,10 +3327,12 @@ def report_all(
     for column in [
         "Skill",
         "Status",
-        "Cases",
+        "Planned",
         "Completed",
         "Failed Runs",
         "Errors",
+        "Incomplete",
+        "Skipped",
         "Duration",
         "Tokens",
         "Cost",
@@ -3237,10 +3343,12 @@ def report_all(
         table.add_row(
             row["skill"],
             row["status"],
-            str(row["cases"]),
+            str(row.get("planned", row.get("cases", ""))),
             str(row["completed"]),
             str(row["failed"]),
             str(row["errors"]),
+            str(row.get("incomplete", 0)),
+            str(row.get("skipped", 0)),
             row["duration"],
             row["tokens"],
             row["cost"],
@@ -3549,6 +3657,44 @@ def compare(
             f"({hash_a[:12]} vs {hash_b[:12]}). Deltas include skill content changes.[/yellow]"
         )
 
+    def _agent_models_for(n: int) -> dict[str, str]:
+        models: dict[str, str] = {}
+        for meta_path in sorted((workspace / f"iteration-{n}").rglob("run_meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            agent_name = str(meta.get("agent") or "")
+            model_name = meta.get("model")
+            if agent_name and isinstance(model_name, str) and model_name:
+                models.setdefault(agent_name, model_name)
+        return models
+
+    agent_models_a = _agent_models_for(iteration_a)
+    agent_models_b = _agent_models_for(iteration_b)
+    if fmt != "json":
+        # Trend gating (Phase 1 item 12): a trend across different agent
+        # configurations or models is not a trend. Warn when either differs.
+        configs_a = set((benchmarks[iteration_a].get("run_summary") or {}).keys())
+        configs_b = set((benchmarks[iteration_b].get("run_summary") or {}).keys())
+        if configs_a != configs_b:
+            console.print(
+                f"[yellow]Warning: agent configurations differ between iterations "
+                f"({sorted(configs_a)} vs {sorted(configs_b)}); treat this as a comparison, not a trend.[/yellow]"
+            )
+        shared_agents = set(agent_models_a) & set(agent_models_b)
+        changed_models = {
+            agent: (agent_models_a[agent], agent_models_b[agent])
+            for agent in shared_agents
+            if agent_models_a[agent] != agent_models_b[agent]
+        }
+        if changed_models:
+            detail = ", ".join(f"{agent}: {old} -> {new}" for agent, (old, new) in sorted(changed_models.items()))
+            console.print(
+                f"[yellow]Warning: agent models differ between iterations ({detail}); "
+                "treat this as a comparison, not a trend.[/yellow]"
+            )
+
     rows = _compare_rows(benchmarks[iteration_a], benchmarks[iteration_b])
     failed_a = _failed_assertion_counter(summaries[iteration_a])
     failed_b = _failed_assertion_counter(summaries[iteration_b])
@@ -3568,6 +3714,8 @@ def compare(
         "iteration_b": iteration_b,
         "skill_hash_a": hash_a,
         "skill_hash_b": hash_b,
+        "agent_models_a": agent_models_a,
+        "agent_models_b": agent_models_b,
         "skill_size_a": size_a,
         "skill_size_b": size_b,
         "skill_size_delta": {
@@ -3840,10 +3988,25 @@ def validate(
         ),
     ),
     strict: bool = typer.Option(False, "--strict", help="Fail on low-signal eval suite design warnings"),
+    skill: Optional[Path] = typer.Option(
+        None,
+        "--skill",
+        "-s",
+        help="Optional skill directory; enables the SKILL.md rule-gap strict warning",
+    ),
 ):
     """Validate an evals.json file against the eval suite schema."""
+    skill_text = None
+    if skill is not None:
+        skill_md = skill / "SKILL.md"
+        if not skill_md.exists():
+            console.print(f"[red]SKILL.md not found in {skill}[/red]")
+            raise typer.Exit(1)
+        skill_text = skill_md.read_text(encoding="utf-8", errors="ignore")
     try:
-        _, report = load_and_validate_suite(evals, eval_ids=eval_ids, side_effect_levels=side_effect_levels)
+        _, report = load_and_validate_suite(
+            evals, eval_ids=eval_ids, side_effect_levels=side_effect_levels, skill_text=skill_text
+        )
     except EvalSuiteValidationError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
@@ -3893,7 +4056,7 @@ def validate_all(
     for path in suites:
         rel = str(path.relative_to(root))
         try:
-            _, report = load_and_validate_suite(path, side_effect_levels=side_effect_levels)
+            suite_obj, report = load_and_validate_suite(path, side_effect_levels=side_effect_levels)
         except EvalSuiteValidationError as e:
             failures += 1
             message = str(e).replace("\n", "; ")
@@ -3926,6 +4089,11 @@ def validate_all(
                         f"{skill_audit['external_links']} skill file(s) link outside the skill directory; "
                         "runs will refuse them unless --allow-external-skill-links is passed"
                     )
+            try:
+                skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                skill_text = ""
+            strict_warnings.extend(skill_rule_gap_warnings(skill_text, suite_obj))
         strict_failed = strict and bool(strict_warnings)
         if strict_failed:
             failures += 1
@@ -4440,6 +4608,13 @@ def init(
     evals_dir.mkdir(parents=True, exist_ok=True)
 
     example_evals, files = _init_template_payload(skill_name, template)
+    # Positive scaffold cases measure skill effect by construction.
+    for case in example_evals.get("evals", []):
+        if case.get("should_trigger") is False:
+            continue
+        tags = case.get("tags") or ["correctness"]
+        if "skill_effect" not in tags:
+            case["tags"] = [*tags, "skill_effect"]
 
     evals_path = evals_dir / "evals.json"
     with open(evals_path, "w", encoding="utf-8") as f:

@@ -173,8 +173,9 @@ class RunMeta(BaseModel):
     # agent then uses whatever its own user/default config says, which this
     # harness cannot see.
     reasoning_effort: Optional[str] = None
-    # Sandbox policy passed to the codex harness (--codex-sandbox). None for
-    # non-codex agents and when the harness default applied.
+    # Effective sandbox policy applied by the codex harness: the explicit
+    # --codex-sandbox value, or "workspace-write" when defaulted. None for
+    # non-codex agents (and on legacy artifacts).
     codex_sandbox: Optional[str] = None
     # API base URL injected into the agent CLI's environment
     # (--harness-base-url). None = the CLI's own default endpoint.
@@ -191,6 +192,19 @@ class RunMeta(BaseModel):
     # Harbor runs keep the artifact workdir in the job directory. Recording
     # it lets `grade` re-run assertions without a second agent run.
     workspace_path: Optional[str] = None
+    # Execution backend provenance (Phase 1): "native" for host runs (the
+    # default also covers legacy artifacts written before this field
+    # existed), "harbor" for container runs.
+    backend: str = "native"
+    # Where the recorded model came from: "explicit" (--agent-model) or
+    # "unknown" (the CLI's own local config decided; ASE cannot see it).
+    # "cli-default" is reserved for a harness default ASE itself applied;
+    # no current harness emits it. Legacy artifacts have None.
+    model_source: Optional[str] = None
+    # UTC start time of this run (ISO 8601). None on legacy artifacts.
+    started_at: Optional[str] = None
+    # Content hash of the --pricing-config mapping, when one was supplied.
+    pricing_config_hash: Optional[str] = None
 
 
 class CleanupManifest(BaseModel):
@@ -382,6 +396,67 @@ class StatsPair(BaseModel):
     n: int = 0
 
 
+class PairedCaseStats(BaseModel):
+    """With/without-skill pairing for one (agent, eval case).
+
+    Rates are means over the observed runs of that arm (errors excluded);
+    ``*_errors_as_fail`` variants in the parent stats count errored runs
+    as 0.0 instead. A rate is None when that arm has no completed run.
+    """
+
+    eval_id: str
+    agent: str
+    should_trigger: bool = True
+    n_with: int = 0
+    n_without: int = 0
+    errors_with: int = 0
+    errors_without: int = 0
+    rate_with: Optional[float] = None
+    rate_without: Optional[float] = None
+    delta: Optional[float] = None
+    # Fraction of the arm's runs that fully passed (all assertions).
+    full_with: Optional[float] = None
+    full_without: Optional[float] = None
+    full_delta: Optional[float] = None
+
+
+class PairedAgentStats(BaseModel):
+    """Per-agent paired summary (Phase 1, additive in benchmark.json).
+
+    Means are equal-weight over cases (mean of per-case deltas), never
+    pooled over runs, so a case with more completed runs cannot dominate.
+    Headline means and win/loss/tie counts cover positive cases only;
+    negative-control deltas live in ``by_trigger_class`` and are never
+    pooled into the headline. Below ``inferential_min_cases`` cases no
+    interval is emitted: counts and delta vectors only (item 11).
+    """
+
+    agent: str
+    cases: list[PairedCaseStats] = Field(default_factory=list)
+    wins: int = 0
+    losses: int = 0
+    ties: int = 0
+    mean_case_delta: Optional[float] = None
+    mean_full_pass_delta: Optional[float] = None
+    errors_as_fail_mean_case_delta: Optional[float] = None
+    errors_as_fail_mean_full_pass_delta: Optional[float] = None
+    # Stratified equal-weight deltas:
+    # {"positive": {...}, "negative_control": {...}} by should_trigger.
+    by_trigger_class: dict[str, dict] = Field(default_factory=dict)
+    # {"deterministic": {...}, "llm": {...}, "unknown": {...}} positive cases.
+    by_method: dict[str, dict] = Field(default_factory=dict)
+    # False-trigger lower bound on negative-control with-skill runs:
+    # invoked/total (unknown telemetry counts in the denominator), plus
+    # the unknown share separately.
+    false_trigger_lower_bound: Optional[float] = None
+    skill_invoked_unknown_share: Optional[float] = None
+    inferential_enabled: bool = False
+    inferential_min_cases: int = 20
+    inferential_method: Optional[str] = None
+    mean_case_delta_ci_low: Optional[float] = None
+    mean_case_delta_ci_high: Optional[float] = None
+
+
 class BenchmarkResult(BaseModel):
     run_summary: dict[str, BenchmarkStats]
     # Per-agent with_skill - without_skill deltas, keyed by agent value.
@@ -389,6 +464,13 @@ class BenchmarkResult(BaseModel):
     # Kept for backward compatibility: equals the single agent's delta when
     # exactly one agent was run, otherwise None.
     delta: Optional[DeltaStats] = None
+    # Phase 1 paired per-case reporting (additive; absent on old artifacts).
+    paired: dict[str, PairedAgentStats] = Field(default_factory=dict)
+    # Provenance (additive): backend, effective grader, judge/candidate
+    # model overlap flag. None on legacy artifacts.
+    backend: Optional[str] = None
+    grader_model: Optional[str] = None
+    judge_overlap: Optional[bool] = None
 
 
 class DeltaStats(BaseModel):

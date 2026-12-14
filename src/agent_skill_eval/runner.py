@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import statistics
@@ -8,6 +9,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +18,7 @@ from rich.markup import escape
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 
 from agent_skill_eval import __version__
-from agent_skill_eval.analysis import percentile, safe_eval_dir, wilson_interval
+from agent_skill_eval.analysis import _bootstrap_delta, percentile, safe_eval_dir, wilson_interval
 from agent_skill_eval.fixtures import build_fixture_file_map
 from agent_skill_eval.git_state import (
     capture_git_state,
@@ -45,6 +47,8 @@ from agent_skill_eval.models import (
     EvalCase,
     EvalSuite,
     GradingResult,
+    PairedAgentStats,
+    PairedCaseStats,
     RunMeta,
     StatsPair,
     TimingData,
@@ -112,6 +116,11 @@ class EvalRunner:
         self.side_effect_levels = [str(level) for level in side_effect_levels] if side_effect_levels else []
         self.budget = budget if budget and budget.enabled else None
         self.pricing = pricing or {}
+        self.pricing_config_hash = (
+            hashlib.sha256(json.dumps(self.pricing, sort_keys=True).encode("utf-8")).hexdigest()
+            if self.pricing
+            else None
+        )
         self.pre_run_commands = pre_run_commands or []
         self.post_grade_commands = post_grade_commands or []
         self.post_run_commands = post_run_commands or []
@@ -153,7 +162,13 @@ class EvalRunner:
         # Filter once, before tasks or metadata exist, so every downstream
         # artifact (evals_meta.json, workspaces, benchmark) naturally
         # describes only the selected cases.
-        suite, report = load_and_validate_suite(self.evals_path, self.eval_ids, self.side_effect_levels)
+        try:
+            skill_text = self.skill_installer.skill_md.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            skill_text = None
+        suite, report = load_and_validate_suite(
+            self.evals_path, self.eval_ids, self.side_effect_levels, skill_text=skill_text
+        )
         self.validation_report = report
         return suite
 
@@ -251,7 +266,17 @@ class EvalRunner:
                             cleanup_entries.append(result["cleanup_entry"])
                     except Exception as e:
                         console.print(f"[red]Error running {key}: {e}[/red]")
-                        results[key] = {"error": str(e)}
+                        # Identity fields (additive): paired reporting and
+                        # summaries group errored runs by agent/case/arm
+                        # instead of dropping them silently.
+                        results[key] = {
+                            "error": str(e),
+                            "eval_id": eval_case.id,
+                            "agent": agent_type.value,
+                            "with_skill": with_skill,
+                            "run_index": run_index,
+                            "should_trigger": eval_case.should_trigger,
+                        }
                         self._progress.emit(
                             "run_error",
                             eval_id=str(eval_case.id),
@@ -327,6 +352,7 @@ class EvalRunner:
 
     def _save_eval_metadata(self, iteration_dir: Path) -> None:
         meta = {
+            "backend": "native",
             "skill_name": self.suite.skill_name,
             "skill_hash": self.skill_hash,
             "skill_size": self.skill_size,
@@ -594,6 +620,10 @@ class EvalRunner:
             skill_invoked=skill_invoked,
             skill_invocation_evidence=skill_invocation_evidence,
             tags=list(eval_case.tags),
+            backend="native",
+            model_source=("explicit" if model else "unknown"),
+            started_at=datetime.fromtimestamp(run_started, tz=timezone.utc).isoformat(),
+            pricing_config_hash=self.pricing_config_hash,
         )
         meta_path = output_dir.parent / "run_meta.json"
         with open(meta_path, "w", encoding="utf-8") as f:
@@ -853,7 +883,14 @@ class EvalRunner:
         )
 
     def _compute_benchmark(self, results: dict[str, dict], iteration_dir: Path) -> BenchmarkResult:
-        return compute_benchmark(results, self.agents, self.with_baseline)
+        return compute_benchmark(
+            results,
+            self.agents,
+            self.with_baseline,
+            grader_model=self.grader_model or None,
+            backend="native",
+            agent_models=self.agent_models or None,
+        )
 
     def _compute_stats(self, results: list[dict]) -> BenchmarkStats:
         return compute_stats(results)
@@ -926,13 +963,251 @@ def compute_stats(results: list[dict]) -> BenchmarkStats:
     )
 
 
-def compute_benchmark(results: dict[str, dict], agents: list[AgentType], with_baseline: bool) -> BenchmarkResult:
+INFERENTIAL_MIN_CASES = 20
+
+
+def _judge_overlap(grader_model: Optional[str], agent_models: Optional[dict]) -> Optional[bool]:
+    if not grader_model or not agent_models:
+        return None
+
+    def bare(model: object) -> str:
+        return str(model).rsplit("/", 1)[-1].lower()
+
+    return any(model and bare(model) == bare(grader_model) for model in agent_models.values())
+
+
+def _mean_or_none(values: list[float]) -> Optional[float]:
+    return round(sum(values) / len(values), 4) if values else None
+
+
+def _method_case_deltas(with_runs: list[dict], without_runs: list[dict]) -> dict[str, float]:
+    """Per-case assertion-pass-rate delta split by grading method."""
+
+    def rates(runs: list[dict]) -> dict[str, Optional[float]]:
+        passed = {"llm": 0, "deterministic": 0, "unknown": 0}
+        graded = {"llm": 0, "deterministic": 0, "unknown": 0}
+        for run in runs:
+            for assertion in (run.get("grading") or {}).get("assertion_results", []):
+                if assertion.get("skipped"):
+                    continue
+                method_name = assertion.get("method")
+                group = "llm" if method_name == "llm" else "unknown" if method_name == "unknown" else "deterministic"
+                graded[group] += 1
+                if assertion.get("passed"):
+                    passed[group] += 1
+        return {g: (passed[g] / graded[g] if graded[g] else None) for g in passed}
+
+    with_rates = rates(with_runs)
+    without_rates = rates(without_runs)
+    return {
+        group: with_rates[group] - without_rates[group]  # type: ignore[operator]
+        for group in with_rates
+        if with_rates[group] is not None and without_rates[group] is not None
+    }
+
+
+def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedAgentStats:
+    """Equal-case-weight paired with/without deltas for one agent (item 10).
+
+    Pairing is by eval case (means over that case's runs per arm); runs are
+    not matched by run_index because arms can complete different counts.
+    Errored runs are excluded from the primary rates and counted as
+    failures in the ``errors_as_fail`` sensitivity fields.
+    """
+    by_case: dict[str, dict] = {}
+    for entry in results.values():
+        if entry.get("agent") != agent_value or entry.get("eval_id") is None:
+            continue
+        case_id = str(entry["eval_id"])
+        bucket = by_case.setdefault(
+            case_id,
+            {"with": [], "without": [], "errors_with": 0, "errors_without": 0, "should_trigger": True},
+        )
+        # False wins: a negative-control case must never be reclassified
+        # positive by an entry that lacks the flag (e.g. early Harbor errors).
+        bucket["should_trigger"] = bucket["should_trigger"] and bool(entry.get("should_trigger", True))
+        arm = "with" if entry.get("with_skill") else "without"
+        if "error" in entry:
+            if not entry.get("skipped"):
+                bucket[f"errors_{arm}"] += 1
+            continue
+        if "grading" in entry:
+            bucket[arm].append(entry)
+
+    cases: list[PairedCaseStats] = []
+    wins = losses = ties = 0
+    case_deltas: list[float] = []
+    full_deltas: list[float] = []
+    eaf_deltas: list[float] = []
+    eaf_full_deltas: list[float] = []
+    method_deltas: dict[str, list[float]] = {"deterministic": [], "llm": [], "unknown": []}
+    trigger_deltas: dict[str, list[float]] = {"positive": [], "negative_control": []}
+    trigger_full: dict[str, list[float]] = {"positive": [], "negative_control": []}
+    negative_invoked: list[Optional[bool]] = []
+
+    for case_id in sorted(by_case):
+        bucket = by_case[case_id]
+        with_runs = bucket["with"]
+        without_runs = bucket["without"]
+
+        def arm_rate(runs: list[dict]) -> Optional[float]:
+            if not runs:
+                return None
+            return round(
+                sum(float((r["grading"]["summary"] or {}).get("pass_rate") or 0.0) for r in runs) / len(runs), 4
+            )
+
+        def arm_full(runs: list[dict]) -> Optional[float]:
+            if not runs:
+                return None
+            return round(sum(1 for r in runs if _is_full_pass(r)) / len(runs), 4)
+
+        rate_with = arm_rate(with_runs)
+        rate_without = arm_rate(without_runs)
+        full_with = arm_full(with_runs)
+        full_without = arm_full(without_runs)
+        delta = round(rate_with - rate_without, 4) if rate_with is not None and rate_without is not None else None
+        full_delta = round(full_with - full_without, 4) if full_with is not None and full_without is not None else None
+
+        def eaf_rate(runs: list[dict], errors: int, full: bool) -> Optional[float]:
+            denom = len(runs) + errors
+            if denom == 0:
+                return None
+            numer = (
+                sum(1 for r in runs if _is_full_pass(r))
+                if full
+                else sum(float((r["grading"]["summary"] or {}).get("pass_rate") or 0.0) for r in runs)
+            )
+            return numer / denom
+
+        eaf_with = eaf_rate(with_runs, bucket["errors_with"], False)
+        eaf_without = eaf_rate(without_runs, bucket["errors_without"], False)
+        eaf_delta = round(eaf_with - eaf_without, 4) if eaf_with is not None and eaf_without is not None else None
+        eaf_full_with = eaf_rate(with_runs, bucket["errors_with"], True)
+        eaf_full_without = eaf_rate(without_runs, bucket["errors_without"], True)
+        eaf_full_delta = (
+            round(eaf_full_with - eaf_full_without, 4)
+            if eaf_full_with is not None and eaf_full_without is not None
+            else None
+        )
+
+        cases.append(
+            PairedCaseStats(
+                eval_id=case_id,
+                agent=agent_value,
+                should_trigger=bucket["should_trigger"],
+                n_with=len(with_runs),
+                n_without=len(without_runs),
+                errors_with=bucket["errors_with"],
+                errors_without=bucket["errors_without"],
+                rate_with=rate_with,
+                rate_without=rate_without,
+                delta=delta,
+                full_with=full_with,
+                full_without=full_without,
+                full_delta=full_delta,
+            )
+        )
+        # Headline means are positive-case only (plan §1): negative-control
+        # deltas are reported in by_trigger_class, never pooled into the
+        # headline. Errors-as-fail uses the same case set as the primary.
+        is_positive = bool(bucket["should_trigger"])
+        if delta is not None:
+            trigger = "positive" if is_positive else "negative_control"
+            trigger_deltas[trigger].append(delta)
+            if full_delta is not None:
+                trigger_full[trigger].append(full_delta)
+            if is_positive:
+                case_deltas.append(delta)
+                if delta > 1e-12:
+                    wins += 1
+                elif delta < -1e-12:
+                    losses += 1
+                else:
+                    ties += 1
+                if full_delta is not None:
+                    full_deltas.append(full_delta)
+                if eaf_delta is not None:
+                    eaf_deltas.append(eaf_delta)
+                if eaf_full_delta is not None:
+                    eaf_full_deltas.append(eaf_full_delta)
+                for group, method_delta in _method_case_deltas(with_runs, without_runs).items():
+                    method_deltas[group].append(method_delta)
+        if not bucket["should_trigger"]:
+            negative_invoked.extend(r.get("skill_invoked") for r in with_runs)
+
+    by_trigger = {
+        name: {
+            "cases": len(trigger_deltas[name]),
+            "mean_case_delta": _mean_or_none(trigger_deltas[name]),
+            "mean_full_pass_delta": _mean_or_none(trigger_full[name]),
+        }
+        for name in ("positive", "negative_control")
+    }
+    by_method = {
+        group: {"cases": len(method_deltas[group]), "mean_case_delta": _mean_or_none(method_deltas[group])}
+        for group in ("deterministic", "llm", "unknown")
+    }
+
+    # False-trigger lower bound (plan §1): invoked/total over ALL negative
+    # with-skill runs — unknowns count in the denominator (assumed not
+    # invoked), which is what makes it a lower bound.
+    known_invoked = [v for v in negative_invoked if v is not None]
+    false_trigger = round(sum(1 for v in known_invoked if v) / len(negative_invoked), 4) if negative_invoked else None
+    unknown_share = round(1 - len(known_invoked) / len(negative_invoked), 4) if negative_invoked else None
+
+    # Item 11: no inferential claims below INFERENTIAL_MIN_CASES cases.
+    inferential_enabled = len(case_deltas) >= INFERENTIAL_MIN_CASES
+    ci_low = ci_high = None
+    inferential_method = None
+    if inferential_enabled:
+        boot = _bootstrap_delta(case_deltas)
+        if boot is not None:
+            ci_low, ci_high = boot["low"], boot["high"]
+            # Case-resample bootstrap over the per-case deltas. Deviation
+            # from plan item 11's Newcombe-at-k=1: Newcombe targets the
+            # binary full-pass estimand, while this CI is for the
+            # assertion-mean delta; one bootstrap covers both k regimes.
+            inferential_method = "case_bootstrap"
+
+    return PairedAgentStats(
+        agent=agent_value,
+        cases=cases,
+        wins=wins,
+        losses=losses,
+        ties=ties,
+        mean_case_delta=_mean_or_none(case_deltas),
+        mean_full_pass_delta=_mean_or_none(full_deltas),
+        errors_as_fail_mean_case_delta=_mean_or_none(eaf_deltas),
+        errors_as_fail_mean_full_pass_delta=_mean_or_none(eaf_full_deltas),
+        by_trigger_class=by_trigger,
+        by_method=by_method,
+        false_trigger_lower_bound=false_trigger,
+        skill_invoked_unknown_share=unknown_share,
+        inferential_enabled=inferential_enabled,
+        inferential_min_cases=INFERENTIAL_MIN_CASES,
+        inferential_method=inferential_method,
+        mean_case_delta_ci_low=ci_low,
+        mean_case_delta_ci_high=ci_high,
+    )
+
+
+def compute_benchmark(
+    results: dict[str, dict],
+    agents: list[AgentType],
+    with_baseline: bool,
+    *,
+    grader_model: Optional[str] = None,
+    backend: Optional[str] = None,
+    agent_models: Optional[dict] = None,
+) -> BenchmarkResult:
     """Compute the benchmark summary from a results dict.
 
     Module-level so it can be called from the ``grade`` command without a
     full ``EvalRunner`` instance. Computes a with/without-skill delta for
     EVERY agent (``deltas``); ``delta`` is kept for backward compatibility
-    and is only set when exactly one agent was run.
+    and is only set when exactly one agent was run. Also computes the
+    Phase 1 paired per-case stats (``paired``) and records provenance.
     """
     run_summary = {}
     deltas: dict[str, DeltaStats] = {}
@@ -970,4 +1245,17 @@ def compute_benchmark(results: dict[str, dict], agents: list[AgentType], with_ba
     if len(agents) == 1 and agents[0].value in deltas:
         delta = deltas[agents[0].value]
 
-    return BenchmarkResult(run_summary=run_summary, deltas=deltas, delta=delta)
+    paired: dict[str, PairedAgentStats] = {}
+    if with_baseline:
+        for agent_type in agents:
+            paired[agent_type.value] = _compute_paired_agent(agent_type.value, results)
+
+    return BenchmarkResult(
+        run_summary=run_summary,
+        deltas=deltas,
+        delta=delta,
+        paired=paired,
+        backend=backend,
+        grader_model=grader_model,
+        judge_overlap=_judge_overlap(grader_model, agent_models),
+    )
