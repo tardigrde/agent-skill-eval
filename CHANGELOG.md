@@ -6,6 +6,59 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.18.0 (2026-12-14)
+
+### Bug Fixes
+
+- **security**: Address Phase 0 review findings B1-B3, S1-S6
+  ([`cc1a213`](https://github.com/tardigrde/agent-skill-eval/commit/cc1a21344e0fcbd18db4812c12ad797f7f4811b7))
+
+B1: install copies exactly the walked content set by file (hash == installed); ignored dirs pruned
+  at any depth, symlinked dirs followed with source checks and a cycle guard, SKILL.md external link
+  refused at construction, audit reads bounded to regular files. B2: fixture sources resolve-checked
+  against the evals root (including nested dir entries), .git fixture targets rejected (native +
+  Harbor export), baseline add/commit run under safe_git_env. B3: key resolution pins against the
+  effective base including the OpenRouter default; OPENAI key alone no longer resolves for it. S1:
+  safe_git_env strips pager/external-diff/template/exec-path/askpass redirects; _changed_paths_since
+  and cleanup push hardened (per-command -c overrides, ext/dash guards); clone rejects dash-leading
+  repos. S2: validate_base_url is a whitelist on the stripped URL (schemeless/ ws rejected, loopback
+  variants accepted); harness validates inherited env URLs and strips the explicit one. S3:
+  HarborRunOptions/export_suite carry allow_external_skill_links and allow_insecure_base_url;
+  agent/grader URLs validated for Harbor too. S4: validate-all surfaces skill audit counts + strict
+  warning and portfolio rows report size errors instead of crashing. S5: doctor probes only after
+  version success, stdin closed, output escape/markup-stripped. S6: terminal stripping also drops
+  C0/C1 controls except tab/newline; applied in Fake harness logs and markdown evidence. Judge
+  sanitize regex broadened; trailing-dot hosts normalized.
+
+### Features
+
+- **security**: Phase 0 residues from plan.md
+  ([`5203a2d`](https://github.com/tardigrde/agent-skill-eval/commit/5203a2dfa69bb1c480663a8d53c67b04cf5cf274))
+
+- Reject skill/fixture destinations resolving outside the workspace and skill sources resolving
+  outside the skill root (internal symlinks allowed; --allow-external-skill-links opts out); audit
+  counts in doctor. - safe_git_env strips GIT_* redirect vars; route fingerprint/read git through
+  it; clone disables repo-executable config, blocks ext::. - Judge prompts use per-call random nonce
+  delimiters, strip forged untrusted tags, repr-escape filenames. - Pin grader keys to known hosts
+  (openrouter.ai, api.openai.com) by exact hostname; require https-or-loopback for credential base
+  URLs (--allow-insecure-base-url opts out). - Strip grader-only env vars from candidate agents
+  (narrow; native stays trusted-skill-only, documented) and list credential env names in doctor
+  (names only) with best-effort auth probes. - Warn (never refuse) when native runs live-external
+  cases; Harbor documented as required for publishable live claims. - Refuse --codex-sandbox
+  danger-full-access in CI unless ASE_ALLOW_CODEX_DANGER_SANDBOX=1; record workspace-write as the
+  effective Codex sandbox when defaulted. - Strip terminal escapes from persisted logs; Rich-escape
+  evidence in report --show-evidence.
+
+### Testing
+
+- **grader**: Make client/sandbox tests hermetic without a local .env
+  ([`a834ed5`](https://github.com/tardigrde/agent-skill-eval/commit/a834ed517a735df7f50d675e48d6cc525dddf5ed))
+
+The default-endpoint client tests relied on a developer .env OPENROUTER_API_KEY (masked locally,
+  absent in CI) after Phase 0 host pinning; the sandbox test now clears CI env vars that GitHub
+  Actions sets.
+
+
 ## v0.17.2 (2026-12-13)
 
 ### Bug Fixes
