@@ -231,8 +231,17 @@ class TestHarnessResilience:
             env = cls(tmp_path, base_url="https://example.test/v1")._build_env()
             assert env["OPENAI_BASE_URL"] == "https://example.test/v1"
 
-    def test_no_base_url_keeps_inherited_env(self, tmp_path):
-        assert ClaudeCodeHarness(tmp_path)._build_env() is None
+    def test_no_base_url_keeps_inherited_env(self, tmp_path, monkeypatch):
+        # Inherited env is kept (harness auth/config discovery), except
+        # grader-only variables which are always stripped (Phase 0).
+        monkeypatch.setenv("RESPONSES_API_API_KEY", "grader-secret")
+        monkeypatch.setenv("AGENTIC_CHAT_MODEL", "grader-model")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "candidate-key")
+        env = ClaudeCodeHarness(tmp_path)._build_env()
+        assert env is not None
+        assert env["ANTHROPIC_API_KEY"] == "candidate-key"
+        assert "RESPONSES_API_API_KEY" not in env
+        assert "AGENTIC_CHAT_MODEL" not in env
 
     def test_get_harness_passes_options(self, tmp_path):
         harness = get_harness(AgentType.CODEX, tmp_path, "gpt-5-mini", base_url="https://x.test", timeout=42)

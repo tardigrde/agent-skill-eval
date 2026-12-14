@@ -18,6 +18,7 @@ from xml.etree import ElementTree as ET
 import typer
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 load_dotenv()
@@ -37,6 +38,7 @@ from agent_skill_eval.graders import (  # noqa: E402
     _split_grader_base_url,
     grade_assertions,
     resolve_grader_api,
+    validate_base_url,
 )
 from agent_skill_eval.harnesses import HARNESSES, get_cli_version  # noqa: E402
 from agent_skill_eval.hooks import HookError  # noqa: E402
@@ -231,6 +233,7 @@ def _grader_settings(
     grader_key_file: Optional[Path],
     grader_openwebui: bool,
     grader_api: Optional[str] = None,
+    allow_insecure_base_url: bool = False,
 ) -> dict:
     # None means the flag was absent (the Typer default), so an explicit
     # '--grader-model <DEFAULT_GRADER_MODEL>' still wins over the env model.
@@ -282,6 +285,13 @@ def _grader_settings(
     if api == GRADER_API_RESPONSES and not openwebui and model and not model_explicit:
         model = os.environ.get("RESPONSES_API_MODEL") or os.environ.get("AGENTIC_CHAT_MODEL") or model
 
+    allow_insecure = allow_insecure_base_url is True
+    try:
+        validate_base_url(base_url, allow_insecure=allow_insecure, what="grader base URL")
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+
     return {
         "model": model,
         "base_url": base_url,
@@ -289,6 +299,7 @@ def _grader_settings(
         "key_file": key_file,
         "allowed_models": allowed_models,
         "openwebui": bool(openwebui and model),
+        "allow_insecure_base_url": allow_insecure,
     }
 
 
@@ -304,6 +315,11 @@ def _missing_grader_credentials_message(
 CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 
 
+def _env_truthy(name: str) -> bool:
+    value = os.environ.get(name)
+    return value is not None and value.strip().lower() not in {"", "0", "false", "no", "off"}
+
+
 def _validate_codex_sandbox(value: Optional[str]) -> Optional[str]:
     if not isinstance(value, str):
         # Direct calls (tests, library use) pass the Typer OptionInfo default.
@@ -311,6 +327,16 @@ def _validate_codex_sandbox(value: Optional[str]) -> Optional[str]:
     if value not in CODEX_SANDBOXES:
         allowed = " or ".join(repr(s) for s in CODEX_SANDBOXES)
         console.print(f"[red]--codex-sandbox only allows {allowed}; got {value!r}[/red]")
+        raise typer.Exit(1)
+    if (
+        value == "danger-full-access"
+        and (_env_truthy("CI") or _env_truthy("GITHUB_ACTIONS"))
+        and os.environ.get("ASE_ALLOW_CODEX_DANGER_SANDBOX") != "1"
+    ):
+        console.print(
+            "[red]Refusing --codex-sandbox danger-full-access in CI. "
+            "Set ASE_ALLOW_CODEX_DANGER_SANDBOX=1 to allow it explicitly.[/red]"
+        )
         raise typer.Exit(1)
     return value
 
@@ -417,6 +443,16 @@ def run(
         None,
         "--codex-sandbox",
         help="Codex sandbox policy: read-only, workspace-write (default), or danger-full-access",
+    ),
+    allow_insecure_base_url: bool = typer.Option(
+        False,
+        "--allow-insecure-base-url",
+        help="Allow http (non-loopback) grader/harness base URLs that carry credentials",
+    ),
+    allow_external_skill_links: bool = typer.Option(
+        False,
+        "--allow-external-skill-links",
+        help="Allow skill files that are symlinks to locations outside the skill directory",
     ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace (instead of fresh git init)"
@@ -540,7 +576,7 @@ def run(
     from agent_skill_eval.skills import SkillInstaller
 
     try:
-        installer = SkillInstaller(skill)
+        installer = SkillInstaller(skill, allow_external_skill_links=allow_external_skill_links)
         for problem in installer.frontmatter_problems():
             console.print(f"[yellow]Warning: {problem}[/yellow]")
         for warning in installer.frontmatter_warnings():
@@ -555,6 +591,7 @@ def run(
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
         grader_api=grader_api,
+        allow_insecure_base_url=allow_insecure_base_url,
     )
 
     if grader["model"] and not LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]):
@@ -677,6 +714,8 @@ def run(
             post_grade_commands=post_grade_commands,
             post_run_commands=post_run_commands,
             reasoning_effort=reasoning_effort,
+            allow_external_skill_links=allow_external_skill_links,
+            allow_insecure_base_url=allow_insecure_base_url,
         )
     except (ValueError, EvalSuiteValidationError) as e:
         # Unknown --eval-id, invalid evals.json, etc.: fail before any model call.
@@ -835,6 +874,16 @@ def run_all(
         "--codex-sandbox",
         help="Codex sandbox policy: read-only, workspace-write (default), or danger-full-access",
     ),
+    allow_insecure_base_url: bool = typer.Option(
+        False,
+        "--allow-insecure-base-url",
+        help="Allow http (non-loopback) grader/harness base URLs that carry credentials",
+    ),
+    allow_external_skill_links: bool = typer.Option(
+        False,
+        "--allow-external-skill-links",
+        help="Allow skill files that are symlinks to locations outside the skill directory",
+    ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace for each suite"
     ),
@@ -947,6 +996,7 @@ def run_all(
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
         grader_api=grader_api,
+        allow_insecure_base_url=allow_insecure_base_url,
     )
     budget = _build_budget_config(
         max_input_tokens=max_input_tokens_per_case,
@@ -1199,6 +1249,8 @@ def run_all(
                 post_grade_commands=post_grade_commands,
                 post_run_commands=post_run_commands,
                 reasoning_effort=reasoning_effort,
+                allow_external_skill_links=allow_external_skill_links,
+                allow_insecure_base_url=allow_insecure_base_url,
             )
             result_dir = runner.run(iteration)
         except Exception as e:
@@ -1323,6 +1375,34 @@ def run_all(
         raise typer.Exit(1)
 
 
+def _auth_probe_command(agent_type: AgentType) -> Optional[list[str]]:
+    return {
+        AgentType.OPENCODE: ["opencode", "auth", "list"],
+        AgentType.CLAUDE_CODE: ["claude", "auth", "status"],
+        AgentType.CODEX: ["codex", "login", "status"],
+    }.get(agent_type)
+
+
+def _run_auth_probe(probe: list[str]) -> tuple[str, str]:
+    try:
+        result = subprocess.run(
+            probe, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        return "warn", f"could not probe auth via {' '.join(probe)} ({type(e).__name__}); verify login manually"
+    first = (result.stdout or result.stderr or "").strip().splitlines()
+    detail = first[0].strip()[:120] if first else ""
+    if result.returncode == 0:
+        return "ok", f"auth probe passed: {detail or 'no output'}"
+    return "warn", f"auth probe failed ({detail or 'non-zero exit'}); first run may fail authentication"
+
+
+def _sensitive_env_names() -> list[str]:
+    """Names (never values) of credential-like env vars present in this process."""
+    pattern = re.compile(r"(_API_KEY|_TOKEN|SECRET|PASSWORD|RESPONSES_API_|AGENTIC_CHAT_)", re.IGNORECASE)
+    return sorted(name for name in os.environ if pattern.search(name) and os.environ.get(name))
+
+
 @app.command()
 def doctor(
     skill: Optional[Path] = typer.Option(None, "--skill", "-s", help="Optional skill directory to check"),
@@ -1409,6 +1489,14 @@ def doctor(
                 "fail",
                 f"Could not run {' '.join(command)}; install/authenticate the CLI before running evals",
             )
+        # Best-effort auth probe: --version proves the binary exists, not
+        # that the first paid call will authenticate. Probe failures are
+        # warnings, never failures (probe commands differ across CLI
+        # versions and some need a TTY).
+        probe = _auth_probe_command(agent_type)
+        if probe is not None:
+            probe_status, probe_detail = _run_auth_probe(probe)
+            add_check(f"agent:{agent_type.value}:auth", probe_status, probe_detail)
 
     if skill is not None:
         try:
@@ -1423,6 +1511,20 @@ def doctor(
                 add_check("skill", "warn", "; ".join(skill_warnings))
             else:
                 add_check("skill", "ok", str(skill))
+            counts = installer.audit_counts()
+            if counts["external_links"]:
+                add_check(
+                    "skill:audit",
+                    "warn",
+                    f"{counts['external_links']} skill file(s) link outside the skill directory; "
+                    "runs will refuse them unless --allow-external-skill-links is passed",
+                )
+            elif counts["symlinks"] or counts["executables"] or counts["binaries"]:
+                add_check(
+                    "skill:audit",
+                    "ok",
+                    f"symlinks={counts['symlinks']} executables={counts['executables']} binaries={counts['binaries']}",
+                )
         except FileNotFoundError as e:
             add_check("skill", "fail", str(e))
     else:
@@ -1438,6 +1540,14 @@ def doctor(
             add_check("evals", "fail", str(e).replace("\n", "; "))
     else:
         add_check("evals", "warn", "No --evals supplied; skipped suite validation")
+
+    credential_names = _sensitive_env_names()
+    add_check(
+        "env:credential-names",
+        "ok",
+        f"{len(credential_names)} credential-like variable(s) set: {', '.join(credential_names) or 'none'}"
+        " (names only; values never shown)",
+    )
 
     grader = _grader_settings(
         grader_model=grader_model,
@@ -1760,6 +1870,11 @@ def grade(
         "--grader-openwebui",
         help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
     ),
+    allow_insecure_base_url: bool = typer.Option(
+        False,
+        "--allow-insecure-base-url",
+        help="Allow http (non-loopback) grader base URLs that carry credentials",
+    ),
     recompute_benchmark: bool = typer.Option(
         False, "--recompute-benchmark", help="Recompute benchmark.json from updated grading.json files"
     ),
@@ -1803,6 +1918,7 @@ def grade(
         grader_key_file=grader_key_file,
         grader_openwebui=grader_openwebui,
         grader_api=grader_api,
+        allow_insecure_base_url=allow_insecure_base_url,
     )
     try:
         llm_grader = (
@@ -1812,6 +1928,7 @@ def grade(
                 api_key_file=grader["key_file"],
                 allowed_models=grader["allowed_models"],
                 api=grader["api"],
+                allow_insecure_base_url=grader["allow_insecure_base_url"],
             )
             if grader["model"]
             else None
@@ -2426,7 +2543,9 @@ def _print_eval_details(iter_dir: Path, show_evidence: bool, markdown: bool, fai
                             print(f"  - {detail}")
                         else:
                             style = "yellow" if result.get("skipped") else "red"
-                            console.print(f"    [{style}]{detail}[/{style}]")
+                            # Evidence is agent-controlled text; escape it so
+                            # markup-like content cannot inject Rich styles.
+                            console.print(f"    [{style}]{markup_escape(detail)}[/{style}]")
 
 
 def _print_html_eval_details(entries, iter_name: str, show_evidence: bool) -> None:

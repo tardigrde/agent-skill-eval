@@ -8,6 +8,8 @@ from pathlib import Path
 
 from rich.console import Console
 
+from agent_skill_eval.git_state import safe_git_env
+
 console = Console()
 
 
@@ -83,11 +85,31 @@ class WorkspaceManager:
         return True
 
     @staticmethod
-    def _copy_fixtures(workspace: Path, fixture_files: dict[str, Path]) -> None:
+    def _assert_dest_within(workspace: Path, dest: Path) -> None:
+        """Reject destinations that resolve outside the workspace.
+
+        ``Path.resolve(strict=False)`` follows symlinks in existing path
+        components, so a cloned repo (or fixture) that plants a symlinked
+        directory cannot redirect a later copy outside the workspace.
+        """
+        root = workspace.resolve()
+        resolved = dest.resolve(strict=False)
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Refusing to write outside the workspace: {dest} resolves to {resolved}")
+
+    @classmethod
+    def _copy_fixtures(cls, workspace: Path, fixture_files: dict[str, Path]) -> None:
         for rel_path, src_path in fixture_files.items():
             dest = workspace / rel_path
+            cls._assert_dest_within(workspace, dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
+            cls._assert_dest_within(workspace, dest)
             if src_path.is_dir():
+                # Check every mirrored destination before copytree writes
+                # through any pre-existing symlinked components.
+                for src_item in src_path.rglob("*"):
+                    rel = src_item.relative_to(src_path)
+                    cls._assert_dest_within(workspace, dest / rel)
                 shutil.copytree(src_path, dest, dirs_exist_ok=True)
             else:
                 shutil.copy2(src_path, dest)
@@ -101,6 +123,7 @@ class WorkspaceManager:
                 cwd=workspace,
                 capture_output=True,
                 check=False,
+                env=safe_git_env(workspace),
             )
             if staged.returncode == 0:
                 return False
@@ -129,6 +152,7 @@ class WorkspaceManager:
             cwd=workspace,
             capture_output=True,
             check=False,
+            env=safe_git_env(workspace),
         )
         if staged.returncode == 0:
             return False
@@ -136,8 +160,23 @@ class WorkspaceManager:
         return True
 
     def _clone_repo(self, workspace: Path) -> None:
+        if self.source_repo and self.source_repo.strip().lower().startswith("ext::"):
+            raise ValueError("Refusing to clone a source repo with the ext:: transport.")
+        # Keep global config (credential helpers, rewrites) for clone/push,
+        # but disable repo-executable config and ext transports per-command.
         subprocess.run(
-            ["git", "clone", self.source_repo, str(workspace)],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.ext.allow=never",
+                "clone",
+                self.source_repo,
+                str(workspace),
+            ],
             capture_output=True,
             check=True,
         )

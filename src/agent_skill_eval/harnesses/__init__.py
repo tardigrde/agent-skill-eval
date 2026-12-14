@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
+from agent_skill_eval.git_state import safe_git_env
 from agent_skill_eval.models import AgentType, TimingData
 
 DEFAULT_TIMEOUT_SECONDS = 600
@@ -179,10 +180,16 @@ class AgentHarness(ABC):
         max_retries: Optional[int] = None,
         pricing: Optional[dict[str, dict]] = None,
         reasoning_effort: Optional[str] = None,
+        allow_insecure_base_url: bool = False,
     ):
+        if base_url:
+            from agent_skill_eval.graders import validate_base_url
+
+            validate_base_url(base_url, allow_insecure=allow_insecure_base_url, what="harness base URL")
         self.workspace = workspace
         self.model = model
         self.base_url = base_url
+        self.allow_insecure_base_url = allow_insecure_base_url
         # Only meaningful when supports_reasoning_effort; callers should
         # treat the effective value as None for harnesses that ignore it.
         self.reasoning_effort = reasoning_effort if self.supports_reasoning_effort else None
@@ -247,11 +254,16 @@ class AgentHarness(ABC):
                 timing.cost_usd_source = "pricing-config"
 
     def _build_env(self) -> Optional[dict[str, str]]:
+        # Narrow strip only: grader-only variables never reach a candidate
+        # agent. Blanket scrubbing is deliberately not done — harness auth
+        # and config live in HOME/env (OAuth files, custom provider key
+        # names, proxies, GH_TOKEN for live skills), and an unsandboxed
+        # native agent could read credential files directly anyway. The
+        # native backend is therefore documented as trusted-skill-only.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RESPONSES_API_", "AGENTIC_CHAT_"))}
         if self.base_url and self.base_url_env:
-            env = dict(os.environ)
             env[self.base_url_env] = self.base_url
-            return env
-        return None
+        return env
 
     def _workspace_fingerprint(self) -> Optional[tuple[str, str]]:
         """(HEAD sha, porcelain status) of the workspace, or None outside git.
@@ -261,6 +273,9 @@ class AgentHarness(ABC):
         attempts' side effects.
         """
         try:
+            # The workspace may be agent-mutated by now; run inspection git
+            # with repo-executable config (core.fsmonitor etc.) disabled.
+            env = safe_git_env(self.workspace)
             head = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
                 cwd=self.workspace,
@@ -269,6 +284,7 @@ class AgentHarness(ABC):
                 encoding="utf-8",
                 timeout=15,
                 check=False,
+                env=env,
             )
             status = subprocess.run(
                 ["git", "status", "--porcelain"],
@@ -278,6 +294,7 @@ class AgentHarness(ABC):
                 encoding="utf-8",
                 timeout=15,
                 check=False,
+                env=env,
             )
         except (subprocess.SubprocessError, OSError):
             return None
@@ -358,10 +375,14 @@ class AgentHarness(ABC):
         timing.non_cached_input_tokens = self.non_cached_input_tokens(timing)
         self.finalize_timing(timing)
 
+        # Persist logs without terminal escapes (they can inject markup or
+        # control sequences when later printed). Structured-event parsing
+        # above already used the raw text, and the returned stdout/stderr
+        # stay raw for in-memory consumers.
         with open(output_dir / "stdout.log", "w", encoding="utf-8") as f:
-            f.write(stdout)
+            f.write(strip_terminal_escapes(stdout))
         with open(output_dir / "stderr.log", "w", encoding="utf-8") as f:
-            f.write(stderr)
+            f.write(strip_terminal_escapes(stderr))
 
         return final_output, timing, stdout, stderr
 
@@ -652,6 +673,7 @@ def get_harness(
     pricing: Optional[dict[str, dict]] = None,
     reasoning_effort: Optional[str] = None,
     codex_sandbox: Optional[str] = None,
+    allow_insecure_base_url: bool = False,
 ) -> AgentHarness:
     cls = HARNESSES[agent_type]
     extra: dict = {}
@@ -665,6 +687,7 @@ def get_harness(
         max_retries=max_retries,
         pricing=pricing,
         reasoning_effort=reasoning_effort,
+        allow_insecure_base_url=allow_insecure_base_url,
         **extra,
     )
 

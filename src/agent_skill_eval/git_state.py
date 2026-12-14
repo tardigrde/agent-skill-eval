@@ -19,6 +19,30 @@ def safe_git_env(workspace: Path | None = None) -> dict[str, str]:
     workspace path passed in (for git's ownership check).
     """
     env = os.environ.copy()
+    # Redirect variables inherited from the caller must not point git at a
+    # repository or transport outside the workspace being inspected.
+    for name in list(env):
+        if (
+            name
+            in {
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_COMMON_DIR",
+                "GIT_NAMESPACE",
+                "GIT_PREFIX",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
+                "GIT_ASKPASS",
+            }
+            or name.startswith("GIT_CONFIG_KEY_")
+            or name.startswith("GIT_CONFIG_VALUE_")
+            or name == "GIT_CONFIG_COUNT"
+            or name == "GIT_CONFIG_PARAMETERS"
+        ):
+            env.pop(name, None)
     env.update(
         {
             "GIT_CONFIG_NOSYSTEM": "1",
