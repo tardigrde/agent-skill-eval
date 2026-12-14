@@ -89,7 +89,7 @@ class TestLLMGraderClient:
         assert "custom.api" in str(grader.client.base_url)
 
     def test_default_base_url_is_openrouter(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "key")
         grader = LLMGrader()
         assert "openrouter.ai" in str(grader.client.base_url)
 
@@ -100,7 +100,7 @@ class TestLLMGraderClient:
         assert "env-base.api" in str(grader.client.base_url)
 
     def test_client_is_cached(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "key")
         grader = LLMGrader()
         client1 = grader.client
         client2 = grader.client
@@ -919,7 +919,11 @@ class TestGraderCliAndManifest:
         _append_manifest_rerun_context(args, {"grader_model": "some/model"}, "opencode")
         assert args[args.index("--grader-api") + 1] == "chat-completions"
 
-    def test_validate_codex_sandbox(self):
+    def test_validate_codex_sandbox(self, monkeypatch):
+        # Outside CI the explicit value is accepted (CI=true in GitHub
+        # Actions would trip the Phase 0 danger-full-access gate).
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
         assert _validate_codex_sandbox("danger-full-access") == "danger-full-access"
         assert _validate_codex_sandbox(None) is None
         with pytest.raises(typer.Exit) as excinfo:
