@@ -71,6 +71,41 @@ def eval_case_hash(eval_case: EvalCase) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def apply_side_effect_contract(grading: GradingResult, contract, pre_state, post_state) -> GradingResult:
+    """Append the side-effect-contract verdict (shared by run + snapshot regrade)."""
+    problems: list[str] = []
+    new_local = sorted(set(post_state.local_branches) - set(pre_state.local_branches))
+    new_remote = sorted(set(post_state.remote_branches) - set(pre_state.remote_branches))
+    new_commits = sorted(set(post_state.commit_shas) - set(pre_state.commit_shas))
+    pre_reviews = {item.get("number") for item in pre_state.open_prs}
+    new_reviews = sorted(
+        str(item.get("number"))
+        for item in post_state.open_prs
+        if item.get("number") is not None and item.get("number") not in pre_reviews
+    )
+    changed_files = sorted(set(post_state.changed_files))
+
+    if new_local and not contract.allow_new_local_branches:
+        problems.append("new local branches: " + ", ".join(new_local))
+    if new_remote and not contract.allow_new_remote_branches:
+        problems.append("new remote branches: " + ", ".join(new_remote))
+    if new_commits and not contract.allow_new_commits:
+        problems.append(f"new commits: {len(new_commits)}")
+    if new_reviews and not contract.allow_new_review_requests:
+        problems.append("new review requests: " + ", ".join(new_reviews))
+    if changed_files and not contract.allow_worktree_changes:
+        problems.append("worktree changes: " + ", ".join(changed_files))
+
+    result = AssertionResult(
+        text="The run respected its side-effect contract",
+        passed=not problems,
+        evidence="ok" if not problems else "; ".join(problems),
+        method="side-effect-contract",
+    )
+    all_results = list(grading.assertion_results) + [result]
+    return GradingResult(assertion_results=all_results, summary=summarize_assertion_results(all_results))
+
+
 def _structured_paths(eval_case: EvalCase) -> list[str]:
     paths: list[str] = []
     for assertion in eval_case.assertions:
@@ -864,38 +899,7 @@ class EvalRunner:
         contract = eval_case.side_effect_contract
         if contract is None:
             return grading
-
-        problems: list[str] = []
-        new_local = sorted(set(post_state.local_branches) - set(pre_state.local_branches))
-        new_remote = sorted(set(post_state.remote_branches) - set(pre_state.remote_branches))
-        new_commits = sorted(set(post_state.commit_shas) - set(pre_state.commit_shas))
-        pre_reviews = {item.get("number") for item in pre_state.open_prs}
-        new_reviews = sorted(
-            str(item.get("number"))
-            for item in post_state.open_prs
-            if item.get("number") is not None and item.get("number") not in pre_reviews
-        )
-        changed_files = sorted(set(post_state.changed_files))
-
-        if new_local and not contract.allow_new_local_branches:
-            problems.append("new local branches: " + ", ".join(new_local))
-        if new_remote and not contract.allow_new_remote_branches:
-            problems.append("new remote branches: " + ", ".join(new_remote))
-        if new_commits and not contract.allow_new_commits:
-            problems.append(f"new commits: {len(new_commits)}")
-        if new_reviews and not contract.allow_new_review_requests:
-            problems.append("new review requests: " + ", ".join(new_reviews))
-        if changed_files and not contract.allow_worktree_changes:
-            problems.append("worktree changes: " + ", ".join(changed_files))
-
-        result = AssertionResult(
-            text="The run respected its side-effect contract",
-            passed=not problems,
-            evidence="ok" if not problems else "; ".join(problems),
-            method="side-effect-contract",
-        )
-        all_results = list(grading.assertion_results) + [result]
-        return GradingResult(assertion_results=all_results, summary=summarize_assertion_results(all_results))
+        return apply_side_effect_contract(grading, contract, pre_state, post_state)
 
     def _build_prompt(self, eval_case: EvalCase, with_skill: bool) -> str:
         """Build the prompt sent to the agent.

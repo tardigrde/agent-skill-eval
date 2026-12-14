@@ -38,13 +38,27 @@ from agent_skill_eval.graders import (  # noqa: E402
     _split_grader_base_url,
     grade_assertions,
     resolve_grader_api,
+    summarize_assertion_results,
     validate_base_url,
 )
 from agent_skill_eval.harnesses import HARNESSES, get_cli_version, strip_terminal_escapes  # noqa: E402
 from agent_skill_eval.hooks import HookError  # noqa: E402
-from agent_skill_eval.models import SIDE_EFFECT_LEVELS, AgentType, BudgetConfig, CleanupManifest  # noqa: E402
-from agent_skill_eval.runner import EvalRunner  # noqa: E402
+from agent_skill_eval.models import (  # noqa: E402
+    SIDE_EFFECT_LEVELS,
+    AgentType,
+    AssertionResult,
+    BudgetConfig,
+    CleanupManifest,
+    EvalCase,
+    GitStateSnapshot,
+    GradingResult,
+    SideEffectContract,
+    TimingData,
+)
+from agent_skill_eval.runner import EvalRunner, apply_side_effect_contract, eval_case_hash  # noqa: E402
 from agent_skill_eval.skills import SkillInstaller  # noqa: E402
+from agent_skill_eval.snapshot import fixture_hashes as _fixture_hashes  # noqa: E402
+from agent_skill_eval.snapshot import load_snapshot  # noqa: E402
 from agent_skill_eval.summary import build_summary_from_artifacts, load_summary  # noqa: E402
 from agent_skill_eval.summary import leaf_config_dirs as _leaf_config_dirs  # noqa: E402
 from agent_skill_eval.validation import (  # noqa: E402
@@ -1943,6 +1957,18 @@ def grade(
     recompute_benchmark: bool = typer.Option(
         False, "--recompute-benchmark", help="Recompute benchmark.json from updated grading.json files"
     ),
+    skill: Optional[Path] = typer.Option(
+        None,
+        "--skill",
+        "-s",
+        help="Optional skill directory; warns when its hash differs from the snapshot fingerprint",
+    ),
+    evals: Optional[Path] = typer.Option(
+        None,
+        "--evals",
+        "-e",
+        help="Optional evals.json; warns when a case/fixture fingerprint differs from the snapshot",
+    ),
 ):
     """Re-grade existing eval results using saved eval metadata and state snapshots."""
     if not workspace.exists():
@@ -1977,6 +2003,18 @@ def grade(
         recorded_api = (meta.get("grader") or {}).get("api")
         grader_api = recorded_api if recorded_api in GRADER_APIS else GRADER_API_CHAT_COMPLETIONS
 
+    # Recorded effective grader (Phase 2): absent flags reuse the grader
+    # the original run actually used, instead of today's defaults/env.
+    recorded_grader = meta.get("grader") or {}
+    if not isinstance(grader_model, str) and isinstance(recorded_grader.get("model"), str):
+        grader_model = recorded_grader["model"]
+    if not isinstance(grader_base_url, str) and isinstance(recorded_grader.get("base_url"), str):
+        grader_base_url = recorded_grader["base_url"]
+    if not isinstance(grader_key_file, (str, Path)) and recorded_grader.get("key_file"):
+        recorded_key = Path(str(recorded_grader["key_file"]))
+        if recorded_key.is_file():
+            grader_key_file = recorded_key
+
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
@@ -2001,6 +2039,73 @@ def grade(
     except Exception:
         llm_grader = None
 
+    # Optional fingerprint inputs (Phase 2): only consulted when the user
+    # explicitly passes --skill/--evals; never ambient re-hashing.
+    expected_skill_hash: str | None = None
+    if isinstance(skill, Path):
+        try:
+            expected_skill_hash = SkillInstaller(skill).content_hash()
+        except (OSError, ValueError) as e:
+            console.print(f"[yellow]Warning: could not hash --skill {skill}: {e}[/yellow]")
+    expected_case_fingerprints: dict[str, tuple[str, dict[str, str]]] = {}
+    if isinstance(evals, Path):
+        try:
+            from agent_skill_eval.fixtures import build_fixture_file_map
+
+            provided = json.loads(evals.read_text(encoding="utf-8"))
+            for case_data in provided.get("evals", []):
+                case_obj = EvalCase(**case_data)
+                combined: dict[str, Path] = {}
+                combined.update(build_fixture_file_map(evals.parent, list(case_obj.files)))
+                combined.update(build_fixture_file_map(evals.parent, list(case_obj.uncommitted_files)))
+                expected_case_fingerprints[str(case_obj.id)] = (
+                    eval_case_hash(case_obj),
+                    _fixture_hashes(combined),
+                )
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            console.print(f"[yellow]Warning: could not fingerprint --evals {evals}: {e}[/yellow]")
+
+    def _fingerprint_warnings(snapshot_manifest: dict, case_id: str) -> list[str]:
+        warnings: list[str] = []
+        if expected_skill_hash and snapshot_manifest.get("skill_hash") != expected_skill_hash:
+            warnings.append(f"skill hash mismatch (snapshot {str(snapshot_manifest.get('skill_hash'))[:12]}...)")
+        expected = expected_case_fingerprints.get(case_id)
+        if expected:
+            expected_hash, expected_fixtures = expected
+            if snapshot_manifest.get("eval_case_hash") != expected_hash:
+                warnings.append("eval case hash mismatch")
+            recorded_fixtures = snapshot_manifest.get("fixture_hashes") or {}
+            for rel, digest in expected_fixtures.items():
+                if rel in recorded_fixtures and recorded_fixtures[rel] != digest:
+                    warnings.append(f"fixture {rel!r} hash mismatch")
+                    break
+        return warnings
+
+    # Recorded budget for synthetic budget verdicts (from summary.json).
+    recorded_budget: BudgetConfig | None = None
+    summary_path = workspace / "summary.json"
+    if summary_path.exists():
+        try:
+            budget_data = json.loads(summary_path.read_text(encoding="utf-8")).get("budget") or {}
+            budget_fields = {
+                field: budget_data.get(field)
+                for field in (
+                    "max_input_tokens",
+                    "max_non_cached_input_tokens",
+                    "max_output_tokens",
+                    "max_reasoning_tokens",
+                    "max_total_tokens",
+                    "max_cost_usd",
+                    "max_duration_seconds",
+                    "action",
+                )
+                if budget_data.get(field) is not None
+            }
+            if budget_fields:
+                recorded_budget = BudgetConfig(**budget_fields)
+        except (OSError, json.JSONDecodeError, ValueError):
+            recorded_budget = None
+
     updated = 0
     for eval_dir in sorted(workspace.glob("eval-*")):
         eval_id = _eval_id_for_dir(eval_dir)
@@ -2021,15 +2126,45 @@ def grade(
                     continue
 
                 workspace_path = None
+                run_backend = None
                 meta_path = config_dir / "run_meta.json"
                 if meta_path.exists():
                     try:
                         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        run_backend = meta.get("backend")
                         candidate = meta.get("workspace_path")
                         if candidate and Path(candidate).is_dir():
                             workspace_path = Path(candidate)
                     except (OSError, json.JSONDecodeError):
                         workspace_path = None
+
+                grading_path = config_dir / "grading.json"
+                original_data = None
+                if grading_path.exists():
+                    try:
+                        original_data = json.loads(grading_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        original_data = None
+                    original_path = config_dir / "grading.original.json"
+                    if original_data is not None and not original_path.exists():
+                        original_path.write_text(json.dumps(original_data, indent=2), encoding="utf-8")
+
+                snapshot = load_snapshot(config_dir)
+                if snapshot is not None:
+                    for warning in _fingerprint_warnings(snapshot["manifest"], eval_id):
+                        console.print(f"  [yellow]Fingerprint warning ({eval_id}): {warning}[/yellow]")
+
+                def _load_recorded_state(name: str) -> GitStateSnapshot | None:
+                    state_path = config_dir / "outputs" / name
+                    if not state_path.exists():
+                        return None
+                    try:
+                        return GitStateSnapshot(**json.loads(state_path.read_text(encoding="utf-8")))
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        return None
+
+                pre_state = _load_recorded_state("pre_state.json")
+                post_state = _load_recorded_state("post_state.json")
 
                 agent_output = output_path.read_text()
                 grading = grade_assertions(
@@ -2038,13 +2173,108 @@ def grade(
                     config_dir / "outputs",
                     eval_case.get("expected_output", ""),
                     llm_grader,
-                    workspace=workspace_path,
-                    pre_state=None,
-                    post_state=None,
+                    workspace=None if snapshot is not None else workspace_path,
+                    pre_state=pre_state,
+                    post_state=post_state,
                     should_trigger=should_trigger,
+                    snapshot=snapshot,
                 )
 
-                grading_path = config_dir / "grading.json"
+                # Harbor iterations preserve recorded verifier verdicts;
+                # only LLM-routed assertions were re-judged above.
+                if run_backend == "harbor" and original_data:
+                    recorded = {
+                        str(r.get("text")): r
+                        for r in original_data.get("assertion_results", [])
+                        if r.get("method") != "llm"
+                    }
+                    preserved = []
+                    for result in grading.assertion_results:
+                        original = recorded.get(result.text)
+                        if original is not None and result.method != "llm":
+                            carried = AssertionResult(**{**original, "evidence_source": "carried"})
+                            preserved.append(carried)
+                        else:
+                            preserved.append(result)
+                    grading = GradingResult(
+                        assertion_results=preserved,
+                        summary=summarize_assertion_results(preserved),
+                    )
+
+                # Synthetic verdicts recomputed from recorded data:
+                # side-effect contract from pre/post states, budget from
+                # timing.json + the recorded budget config.
+                contract_data = eval_case.get("side_effect_contract")
+                if contract_data and pre_state is not None and post_state is not None:
+                    try:
+                        contract = SideEffectContract(**contract_data)
+                    except ValueError:
+                        contract = None
+                    if contract is not None and not any(
+                        r.method == "side-effect-contract" for r in grading.assertion_results
+                    ):
+                        grading = apply_side_effect_contract(grading, contract, pre_state, post_state)
+                        for result in grading.assertion_results:
+                            if result.method == "side-effect-contract":
+                                result.evidence_source = "git-state"
+                if recorded_budget is not None and recorded_budget.enabled:
+                    timing_path = config_dir / "timing.json"
+                    if timing_path.exists():
+                        try:
+                            timing_obj = TimingData(**json.loads(timing_path.read_text(encoding="utf-8")))
+                        except (OSError, json.JSONDecodeError, ValueError):
+                            timing_obj = None
+                        if timing_obj is not None:
+                            violations = recorded_budget.violations(timing_obj)
+                            if (
+                                violations
+                                and recorded_budget.action != "warn"
+                                and not any(r.method == "budget" for r in grading.assertion_results)
+                            ):
+                                budget_result = AssertionResult(
+                                    text="The run stayed within its budget",
+                                    passed=False,
+                                    evidence="budget exceeded: " + "; ".join(violations),
+                                    method="budget",
+                                    evidence_source="log",
+                                )
+                                all_results = [*grading.assertion_results, budget_result]
+                                grading = GradingResult(
+                                    assertion_results=all_results,
+                                    summary=summarize_assertion_results(all_results),
+                                )
+
+                # Hook verdicts are carried forward, tagged, never re-run
+                # or invented (dedupe by method+text).
+                if original_data:
+                    seen = {(r.method, r.text) for r in grading.assertion_results}
+                    carried_results = list(grading.assertion_results)
+                    for original in original_data.get("assertion_results", []):
+                        if original.get("method") != "hook":
+                            continue
+                        key = (str(original.get("method")), str(original.get("text")))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        carried_results.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                    if len(carried_results) != len(grading.assertion_results):
+                        grading = GradingResult(
+                            assertion_results=carried_results,
+                            summary=summarize_assertion_results(carried_results),
+                        )
+
+                if original_data:
+                    original_by_text = {
+                        str(r.get("text")): bool(r.get("passed")) for r in original_data.get("assertion_results", [])
+                    }
+                    for result in grading.assertion_results:
+                        if result.text in original_by_text and original_by_text[result.text] != result.passed:
+                            console.print(
+                                f"    [yellow]changed: {result.text!r} "
+                                f"{original_by_text[result.text]} -> {result.passed} "
+                                f"({result.evidence_source})[/yellow]"
+                            )
+
                 with open(grading_path, "w", encoding="utf-8") as f:
                     json.dump(grading.model_dump(), f, indent=2)
 
