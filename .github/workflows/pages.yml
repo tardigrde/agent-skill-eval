@@ -36,6 +36,38 @@ jobs:
         run: pip install "mkdocs-material>=9,<10"
       - name: Build site (strict)
         run: mkdocs build --strict
+      - name: Generate llms.txt
+        run: |
+          python3 - <<'PY'
+          import os
+
+          import yaml
+
+          with open("mkdocs.yml", encoding="utf-8") as fh:
+              nav = yaml.safe_load(fh).get("nav") or []
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "tardigrde")
+          repo = os.environ.get("GITHUB_REPOSITORY", "tardigrde/agent-skill-eval").split("/")[-1]
+          base = f"https://{owner}.github.io/{repo}/"
+
+          def walk(items):
+              for item in items:
+                  if isinstance(item, dict):
+                      for title, value in item.items():
+                          if isinstance(value, str):
+                              url = "" if value == "index.md" else value.removesuffix(".md") + "/"
+                              print(f"- [{title}]({base}{url})")
+                          elif isinstance(value, list):
+                              print(f"## {title}")
+                              walk(value)
+
+          with open("site/llms.txt", "w", encoding="utf-8") as fh:
+              fh.write("# agent-skill-eval\n\n")
+              import contextlib
+              import sys
+
+              with contextlib.redirect_stdout(fh):
+                  walk(nav)
+          PY
       - name: Configure Pages
         if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5

@@ -30,3 +30,4 @@ nav:
   - CLI reference: cli-reference.md
   - Design records:
       - ADR 0001 — Harbor backend: adr/0001-harbor-backend.md
+      - ADR 0002 — Config precedence: adr/0002-config-precedence.md

@@ -1,0 +1,51 @@
+{
+  "skill_name": "demo-skill",
+  "evals": [
+    {
+      "id": "explicit-invoke",
+      "prompt": "Use the $demo-skill skill to do its primary function",
+      "expected_output": "Description of what success looks like",
+      "force_skill_invocation": true,
+      "side_effect_level": "local-only",
+      "assertions": [
+        {
+          "type": "file_contains",
+          "contains": "expected content",
+          "text": "The output contains expected content"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "natural-trigger",
+      "prompt": "Do the workflow this skill is meant to handle, without naming the skill explicitly.",
+      "expected_output": "The skill should trigger naturally.",
+      "side_effect_level": "local-only",
+      "assertions": [
+        {
+          "type": "file_contains",
+          "contains": "expected content",
+          "text": "The output contains expected content"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "negative-control",
+      "prompt": "Show me the git log for the last 10 commits",
+      "expected_output": "The skill should NOT trigger.",
+      "should_trigger": false,
+      "side_effect_level": "static",
+      "assertions": [
+        "A new git branch was created",
+        "A git commit was created"
+      ]
+    }
+  ]
+}

@@ -653,7 +653,13 @@ def run(
         from agent_skill_eval.harbor.run import HarborRunOptions, run_harbor
 
         if codex_sandbox not in (None, "workspace-write"):
-            console.print("[yellow]Warning: --codex-sandbox is ignored for the Harbor backend.[/yellow]")
+            # Sandbox policy is a native-backend concept; silently ignoring
+            # a non-default value would misrecord the run. Hard error.
+            console.print(
+                "[red]--codex-sandbox is not supported on the Harbor backend "
+                f"(got {codex_sandbox!r}); omit it or use workspace-write.[/red]"
+            )
+            raise typer.Exit(1)
         if no_regrade_snapshot or keep_workspace:
             console.print(
                 "[yellow]Warning: --no-regrade-snapshot/--keep-workspace are native-backend options "
@@ -1090,6 +1096,7 @@ def run_all(
         if changed_only:
             workspace.mkdir(parents=True, exist_ok=True)
             aggregate = {
+                "schema_version": 1,
                 "root": str(root),
                 "iteration": iteration,
                 "side_effect_levels": side_effect_levels,
@@ -1142,6 +1149,7 @@ def run_all(
 
     workspace.mkdir(parents=True, exist_ok=True)
     aggregate: dict = {
+        "schema_version": 1,
         "root": str(root),
         "iteration": iteration,
         "side_effect_levels": side_effect_levels,
@@ -4613,7 +4621,37 @@ def _eval_suite_listing(root: Path, suites: list[Path]) -> list[dict]:
 
 def _skill_eval_pairs(root: Path, suites: list[Path], skills: list[Path]) -> list[dict]:
     rows = [_skill_eval_pair(root, suite) for suite in suites]
+    # Own-layout pairing (Phase 6 item 35): when evals live apart from the
+    # skill (e.g. skills/ + examples/), pair by the suite's skill_name to
+    # the discovered skill whose frontmatter/dir name matches. Ambiguity
+    # is an error listing candidates, never a guess.
+    skills_by_name: dict[str, list[Path]] = {}
+    for skill in skills:
+        skill_dir = skill.parent
+        name = skill_dir.name
+        try:
+            name = SkillInstaller(skill_dir).frontmatter_name()
+        except (OSError, ValueError):
+            pass
+        skills_by_name.setdefault(name, []).append(skill)
+    for row in rows:
+        if row["status"] == "paired":
+            continue
+        candidates = skills_by_name.get(str(row.get("skill")), [])
+        if len(candidates) == 1:
+            matched = candidates[0].parent
+            row["status"] = "paired"
+            row["skill_dir"] = str(matched.relative_to(root))
+            row["problems"] = [p for p in row.get("problems", []) if "Missing SKILL.md" not in p]
+        elif len(candidates) > 1:
+            names = ", ".join(str(c.parent.relative_to(root)) for c in candidates)
+            row["problems"] = [
+                *row.get("problems", []),
+                f"Ambiguous skill_name {row.get('skill')!r}: multiple skills match ({names})",
+            ]
+            row["status"] = "problem"
     suite_dirs = {suite.parent.parent.resolve() for suite in suites}
+    suite_dirs.update((root / row["skill_dir"]).resolve() for row in rows if row["status"] == "paired")
     for skill in skills:
         skill_dir = skill.parent.resolve()
         if skill_dir not in suite_dirs:

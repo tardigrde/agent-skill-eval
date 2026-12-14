@@ -294,6 +294,7 @@ def build_run_summary(
     }
 
     summary = {
+        "schema_version": 1,
         "backend": backend,
         "skill_name": skill_name,
         "skill_hash": skill_hash,

@@ -13,6 +13,8 @@ pip install agent-skill-eval
 pip install 'agent-skill-eval[harbor]'
 ```
 
+Or as an isolated uv tool (no environment pollution): `uv tool install agent-skill-eval`, or one-off with `uvx agent-skill-eval --help`.
+
 The native runner supports Python 3.11+. Harbor 0.26 requires Python 3.12+ and Docker. The `harbor` extra uses a version marker, so installing it on 3.11 is a no-op and `--backend harbor` reports a clear error.
 
 This installs two identical commands: `agent-skill-eval` and the short alias `ase`. The CLI is also runnable as a module — `python -m agent_skill_eval run ...` — which is handy when the scripts directory isn't on your `PATH` or you want to pin the interpreter (e.g. `uv run python -m agent_skill_eval`).
@@ -100,6 +102,19 @@ This scaffolds `my-skill/SKILL.md` (frontmatter template), `my-skill/evals/evals
 ## Example skills
 
 Five example skills ship with the repo, chosen to exercise different grading surfaces. The [README](https://github.com/tardigrde/agent-skill-eval/blob/main/README.md#example-skills) lists them and links to each skill. The layout is the same in every example: [`skills/`](https://github.com/tardigrde/agent-skill-eval/tree/main/skills) holds the artifact being evaluated, and [`examples/`](https://github.com/tardigrde/agent-skill-eval/tree/main/examples) holds its test cases. That split lets you test one skill against many suites, or one suite against many skill versions.
+## Validate in CI (no paid runs)
+
+Validation needs no API keys and makes no model calls, so it is safe for pull-request CI (including forks, where secrets are unavailable anyway):
+
+```yaml
+- name: Validate eval suites
+  run: |
+    pip install agent-skill-eval
+    agent-skill-eval validate-all --root . --strict
+```
+
+Point `--root` at the directory holding your skills/evals. Paid eval runs belong in scheduled or manual workflows with secrets configured — never in the validate-only gate.
+
 ## Agent-specific details
 
 | Agent | Command | Skill install path |

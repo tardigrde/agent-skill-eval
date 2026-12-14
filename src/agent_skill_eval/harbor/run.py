@@ -224,6 +224,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         options.side_effect_levels,
     )
     evals_meta = {
+        "schema_version": 1,
         "backend": "harbor",
         "skill_name": skill_name,
         "skill_hash": skill_hash,

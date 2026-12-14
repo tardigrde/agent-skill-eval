@@ -455,6 +455,7 @@ class EvalRunner:
 
     def _save_eval_metadata(self, iteration_dir: Path) -> None:
         meta = {
+            "schema_version": 1,
             "backend": "native",
             "skill_name": self.suite.skill_name,
             "skill_hash": self.skill_hash,

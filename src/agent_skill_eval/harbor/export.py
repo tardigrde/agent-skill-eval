@@ -36,6 +36,27 @@ _IMAGE_RE = re.compile(r"[A-Za-z0-9._:/@+-]+")
 _DEFERRED_STRUCTURED = {"command_ran", "command_not_ran", "tests_pass"}
 _DEFERRED_PROSE = {"pushed", "pr-created", "command-ran", "content-contains", "valid-json", "llm"}
 
+# Every EvalCase field classified for the Harbor backend (plan.md Phase 6,
+# item 33). A test asserts this registry covers EvalCase.model_fields
+# exactly, so new fields cannot silently become unsupported.
+# - supported: exported into the task and graded by the container verifier
+# - deferred: graded on the host by the importer (transcript/state inputs)
+# - rejected: non-default values hard-error at export/run time
+HARBOR_FIELD_CLASSIFICATION: dict[str, str] = {
+    "id": "supported",
+    "prompt": "supported",
+    "expected_output": "supported",
+    "files": "supported",
+    "uncommitted_files": "rejected",
+    "assertions": "supported",
+    "should_trigger": "supported",
+    "force_skill_invocation": "supported",
+    "stage_files": "deferred",
+    "side_effect_level": "supported",
+    "side_effect_contract": "deferred",
+    "tags": "supported",
+}
+
 
 def _structured(assertion: AssertionSpec) -> StructuredAssertion | None:
     return assertion if isinstance(assertion, StructuredAssertion) else None
@@ -147,6 +168,14 @@ def export_suite(
     frontmatter_name = installer.frontmatter_name()
 
     suite, _report = load_and_validate_suite(evals_path, eval_ids, side_effect_levels)
+
+    for case in suite.evals:
+        if case.uncommitted_files:
+            raise ValueError(
+                f"Case {case.id!r} uses uncommitted_files, which the Harbor backend does not support "
+                "(fixtures are committed into the task image; the dirty-workspace premise cannot be "
+                "expressed yet). Run it on the native backend, or remove uncommitted_files."
+            )
 
     if out_dir.exists() and any(out_dir.iterdir()):
         if not force:
