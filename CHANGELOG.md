@@ -6,6 +6,54 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.21.0 (2026-12-14)
+
+### Bug Fixes
+
+- **snapshot**: Address Phase 2 review findings B1-B3 and should-fixes
+  ([`c07482a`](https://github.com/tardigrde/agent-skill-eval/commit/c07482a2d57b5171d8455132c6135313bf5428c7))
+
+B1: snapshot mode never fabricates verdicts — missing listing reads as truncated, git-prose without
+  recorded states skips, valid-json skips when JSON was capture-skipped, command/tests checks skip
+  with no log evidence, json_path_not_exists on a deleted file passes decisively. B2: synthetic
+  contract/budget verdicts that cannot be recomputed are carried from the original grading instead
+  of silently dropped (Harbor included); malformed originals are guarded. B3: secret-path detection
+  covers secret/credential dirs, kube/aws/ssh dirs, .npmrc/.netrc, token/api-key filenames;
+  .env.example and word-substring false positives excluded. Capture: structured>changed>judge cap
+  priority, changed set is status ∪ committed diff ∪ capture-time status, post-read cap guard,
+  dir/symlink listing entries with targets, total hash budget, and capture failures no longer abort
+  a graded run. Item 19: per-iteration regrade_manifest.json indexes snapshots with fingerprints,
+  skips, and redaction counts. Grade: suite/run meta no longer shadow; backend falls back correctly;
+  recorded key-file absence warns; corrupt originals preserved byte-for-byte; diffs keyed by
+  (method,text) with passed/failed/skipped statuses and escaped text; fingerprint fixture-set diffs
+  warn once per case; Harbor warns on native-only flags and records key_file. Judge snapshot context
+  now mirrors live filtering; LLM skip results are tagged log, answered snapshot.
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`6baf913`](https://github.com/tardigrde/agent-skill-eval/commit/6baf913bd482953889d459be0111cfa33c38531f))
+
+### Features
+
+- **grade**: Phase 2 snapshot-mode regrade consumption
+  ([`e9bf107`](https://github.com/tardigrde/agent-skill-eval/commit/e9bf107120dcd9e99fd416fa273dcd427777d867))
+
+DeterministicGrader gains snapshot mode: structured file checks read captured contents,
+  file_exists/file_unchanged read recorded listings, git_clean compares recorded porcelain, prose
+  file/JSON checks read the snapshot, pr-created skips live gh, and missing evidence is skipped
+  (never pass/fail). LLM judge receives listing/contents from the snapshot. Results carry
+  evidence_source (live/snapshot/git-state/ log/carried). grade consumes snapshots when present,
+  reuses the recorded effective grader when no flags are given, preserves grading.original.json on
+  first regrade, prints changed assertions, recomputes side-effect contract and budget verdicts from
+  recorded data, carries hook verdicts tagged carried, preserves Harbor verifier verdicts
+  (re-judging only LLM assertions), and warns on --skill/--evals fingerprint mismatches only when
+  explicitly passed.
+
+Verified: 598 tests pass; live both-arms Meta run regrades from snapshot with no grader flags, all
+  verdicts snapshot-sourced and originals preserved.
+
+
 ## v0.20.0 (2026-12-14)
 
 ### Continuous Integration
