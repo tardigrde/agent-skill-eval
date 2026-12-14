@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Optional
@@ -37,6 +38,9 @@ LISTING_FILENAME = "listing.json"
 # per-agent skill-install trees are not agent artifacts.
 _JUDGE_EXCLUDED_DIRS = (".git", ".claude", ".opencode", ".codex", ".agents", ".fake")
 _SECRET_BASENAMES = {"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"}
+_SECRET_DIR_PARTS = {"secrets", "credentials", ".kube", ".aws", ".gnupg", ".ssh"}
+_SECRET_STEM_TOKENS = {"secret", "secrets", "credential", "credentials", "passwd", "password", "token", "tokens"}
+LISTING_TOTAL_HASH_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -46,62 +50,115 @@ def _sha256_bytes(data: bytes) -> str:
 def list_workspace(workspace: Path) -> tuple[list[dict], bool]:
     """Hash listing of a workspace (``.git`` excluded, symlinks not followed).
 
-    Returns (entries, truncated). Entries are sorted by path; files over
-    LISTING_HASH_MAX_BYTES keep size/mode with sha256=None so a huge
-    cloned tree cannot make capture unbounded.
+    Returns (entries, truncated). Entries are sorted by path and include
+    directories and symlinks (never followed); files over the per-file
+    hash cap, or beyond the total hash budget, keep size/mode with
+    sha256=None so a huge cloned tree cannot make capture unbounded.
     """
     entries: list[dict] = []
     truncated = False
-    for dirpath, dirnames, filenames in os.walk(workspace):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        for name in sorted(filenames):
-            path = Path(dirpath) / name
-            try:
-                rel = path.relative_to(workspace).as_posix()
-            except ValueError:
-                continue
-            try:
-                info = path.lstat()
-            except OSError:
-                continue
-            mode = stat.S_IMODE(info.st_mode)
-            if path.is_symlink():
-                entries.append(
-                    {
-                        "path": rel,
-                        "type": "symlink",
-                        "size": info.st_size,
-                        "sha256": None,
-                        "mode": mode,
-                    }
-                )
-            elif stat.S_ISREG(info.st_mode):
-                digest = None
-                if info.st_size <= LISTING_HASH_MAX_BYTES:
-                    try:
-                        digest = _sha256_bytes(path.read_bytes())
-                    except OSError:
-                        digest = None
-                entries.append({"path": rel, "type": "file", "size": info.st_size, "sha256": digest, "mode": mode})
-            else:
-                entries.append({"path": rel, "type": "other", "size": info.st_size, "sha256": None, "mode": mode})
-            if len(entries) >= LISTING_MAX_ENTRIES:
-                truncated = True
-                return entries, truncated
+    hashed_bytes = 0
+
+    class _Truncated(Exception):
+        pass
+
+    def add(entry: dict) -> None:
+        entries.append(entry)
+        if len(entries) >= LISTING_MAX_ENTRIES:
+            raise _Truncated
+
+    def link_target(path: Path) -> str | None:
+        try:
+            return os.readlink(path)
+        except OSError:
+            return None
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(workspace):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for name in dirnames:
+                path = Path(dirpath) / name
+                try:
+                    rel = path.relative_to(workspace).as_posix()
+                    info = path.lstat()
+                except (ValueError, OSError):
+                    continue
+                mode = stat.S_IMODE(info.st_mode)
+                if path.is_symlink():
+                    add(
+                        {
+                            "path": rel,
+                            "type": "symlink",
+                            "size": info.st_size,
+                            "sha256": None,
+                            "mode": mode,
+                            "target": link_target(path),
+                        }
+                    )
+                else:
+                    add({"path": rel, "type": "dir", "size": info.st_size, "sha256": None, "mode": mode})
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                try:
+                    rel = path.relative_to(workspace).as_posix()
+                except ValueError:
+                    continue
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                mode = stat.S_IMODE(info.st_mode)
+                if path.is_symlink():
+                    add(
+                        {
+                            "path": rel,
+                            "type": "symlink",
+                            "size": info.st_size,
+                            "sha256": None,
+                            "mode": mode,
+                            "target": link_target(path),
+                        }
+                    )
+                elif stat.S_ISREG(info.st_mode):
+                    digest = None
+                    if (
+                        info.st_size <= LISTING_HASH_MAX_BYTES
+                        and hashed_bytes + info.st_size <= LISTING_TOTAL_HASH_MAX_BYTES
+                    ):
+                        try:
+                            data = path.read_bytes()
+                        except OSError:
+                            data = None
+                        if data is not None and len(data) <= LISTING_HASH_MAX_BYTES:
+                            digest = _sha256_bytes(data)
+                            hashed_bytes += len(data)
+                    add({"path": rel, "type": "file", "size": info.st_size, "sha256": digest, "mode": mode})
+                else:
+                    add({"path": rel, "type": "other", "size": info.st_size, "sha256": None, "mode": mode})
+    except _Truncated:
+        truncated = True
     entries.sort(key=lambda e: e["path"])
     return entries, truncated
 
 
 def _is_secret_path(rel_posix: str) -> bool:
     parts = Path(rel_posix).parts
-    name = parts[-1].lower() if parts else ""
-    if name.startswith(".env"):
+    lowered_parts = [p.lower() for p in parts]
+    if any(part in _SECRET_DIR_PARTS for part in lowered_parts):
         return True
-    if name in _SECRET_BASENAMES:
+    name = lowered_parts[-1] if parts else ""
+    if name.startswith(".env"):
+        # .env.example/.sample/.template are documentation, not credentials.
+        return not any(marker in name for marker in (".example", ".sample", ".template"))
+    if name in _SECRET_BASENAMES or name in {".npmrc", ".netrc", ".dockercfg", ".git-credentials"}:
         return True
     if name.endswith((".key", ".pem", ".p12", ".pfx")):
         return True
-    return "secret" in name or "credential" in name
+    stem = name.rsplit(".", 1)[0]
+    tokens = [t for t in re.split(r"[^a-z0-9]+", stem) if t]
+    if any(token in _SECRET_STEM_TOKENS for token in tokens):
+        return True
+    return "apikey" in "".join(tokens) or "api-key" in name or "api_key" in name
 
 
 def _judge_visible_files(workspace: Path, limit: int = 10) -> list[str]:
@@ -177,17 +234,23 @@ def capture_snapshot(
         encoding="utf-8",
     )
 
-    wanted: set[str] = set()
-    for rel in structured_paths:
+    # Priority order under the per-run cap: structured-assertion paths
+    # first, then changed files, then judge-visible fillers. Alphabetical
+    # capture would let judge files starve the paths grading needs.
+    ordered: list[str] = []
+
+    def _add_wanted(rel: str) -> None:
+        if rel and rel not in ordered:
+            ordered.append(rel)
+
+    for rel in sorted(structured_paths):
         if rel:
-            wanted.add(rel.replace("\\", "/"))
-    for rel in changed_files:
+            _add_wanted(rel.replace("\\", "/"))
+    for rel in sorted(changed_files):
         # git porcelain renames arrive as "old -> new".
-        candidate = rel.rsplit(" -> ", 1)[-1].strip().strip('"')
-        if candidate:
-            wanted.add(candidate)
+        _add_wanted(rel.rsplit(" -> ", 1)[-1].strip().strip('"'))
     for rel in _judge_visible_files(workspace):
-        wanted.add(rel)
+        _add_wanted(rel)
 
     if values is None:
         key_files = (grader_key_file,) if grader_key_file else ()
@@ -199,7 +262,7 @@ def capture_snapshot(
     redactions = 0
     stored_bytes = 0
 
-    for rel in sorted(wanted):
+    for rel in ordered:
         dest = workspace / rel
         if ".." in Path(rel).parts or Path(rel).is_absolute():
             skipped.append({"path": rel, "reason": "outside_workspace"})
@@ -235,13 +298,20 @@ def capture_snapshot(
         except OSError:
             skipped.append({"path": rel, "reason": "missing"})
             continue
+        # Post-read guard: the file may have grown since stat().
+        if len(raw) > SNAPSHOT_PER_FILE_MAX_BYTES:
+            skipped.append({"path": rel, "reason": "too_large"})
+            continue
         if b"\0" in raw[:8192]:
             skipped.append({"path": rel, "reason": "binary"})
             continue
         text = raw.decode("utf-8", errors="replace")
         text, count = redact_text(text, values)
-        redactions += count
         stored = text.encode("utf-8")
+        if stored_bytes + len(stored) > SNAPSHOT_PER_RUN_MAX_BYTES:
+            skipped.append({"path": rel, "reason": "capped"})
+            continue
+        redactions += count
         target = files_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(stored)
@@ -255,6 +325,8 @@ def capture_snapshot(
             }
         )
 
+    captured.sort(key=lambda f: f["path"])
+    skipped.sort(key=lambda s: s["path"])
     manifest = {
         "schema_version": 1,
         "kind": "regrade-snapshot",
@@ -290,11 +362,17 @@ def load_snapshot(config_dir: Path) -> Optional[dict]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    listing = {}
+    if not isinstance(manifest, dict):
+        return None
+    # A missing/corrupt listing must read as truncated (evidence
+    # unavailable -> skipped), never as an empty decisive listing.
+    listing = {"pre": [], "post": [], "pre_truncated": True, "post_truncated": True}
     listing_path = snapshot_dir / LISTING_FILENAME
     if listing_path.is_file():
         try:
-            listing = json.loads(listing_path.read_text(encoding="utf-8"))
+            loaded = json.loads(listing_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                listing = loaded
         except (OSError, json.JSONDecodeError):
-            listing = {}
+            pass
     return {"manifest": manifest, "listing": listing, "dir": snapshot_dir}

@@ -233,6 +233,19 @@ def _normalize_assertion_text(text: str) -> str:
     return " ".join(text.lower().split()).rstrip(".")
 
 
+def _snapshot_evidence_source(method: str) -> str:
+    """Evidence source for a snapshot-mode verdict by grading method."""
+    if method in {"git-branch", "git-commit", "pushed", "pr-created"}:
+        return "git-state"
+    if method in {"command-ran"} or method in {
+        "structured:command_ran",
+        "structured:command_not_ran",
+        "structured:tests_pass",
+    }:
+        return "log"
+    return "snapshot"
+
+
 def _load_state(path: Path) -> Optional[GitStateSnapshot]:
     if not path.exists():
         return None
@@ -256,9 +269,72 @@ class DeterministicGrader:
         self,
         pre_state: GitStateSnapshot | None = None,
         post_state: GitStateSnapshot | None = None,
+        snapshot: dict | None = None,
     ):
         self.pre_state = pre_state
         self.post_state = post_state
+        # Loaded regrade snapshot (snapshot.load_snapshot result) or None
+        # for live grading. In snapshot mode no live git/gh is consulted
+        # and missing evidence is skipped, never passed or failed.
+        self.snapshot = snapshot
+
+    # -- snapshot accessors -------------------------------------------------
+    def _snap_manifest(self) -> dict:
+        return (self.snapshot or {}).get("manifest") or {}
+
+    def _snap_text(self, rel: str) -> tuple[str | None, str | None]:
+        """(text, skip_reason): captured content for rel, or why unavailable."""
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            return None, "outside_workspace"
+        captured = {f["path"]: f for f in self._snap_manifest().get("files", [])}
+        if rel in captured:
+            files_root = (self.snapshot["dir"] / "files").resolve(strict=False)  # type: ignore[index]
+            path = self.snapshot["dir"] / "files" / rel  # type: ignore[index]
+            if not path.resolve(strict=False).is_relative_to(files_root):
+                return None, "outside_workspace"
+            try:
+                return path.read_text(encoding="utf-8", errors="replace"), None
+            except OSError:
+                return None, "missing"
+        skipped = {s["path"]: s["reason"] for s in self._snap_manifest().get("skipped", [])}
+        return None, skipped.get(rel, "not_captured")
+
+    def _snap_listing_map(self, which: str) -> dict[str, dict]:
+        listing = (self.snapshot or {}).get("listing") or {}
+        return {e["path"]: e for e in listing.get(which, []) if isinstance(e, dict) and "path" in e}
+
+    def _snap_listing_truncated(self, which: str) -> bool:
+        listing = (self.snapshot or {}).get("listing") or {}
+        return bool(listing.get(f"{which}_truncated"))
+
+    def _snap_skipped_result(self, text: str, method: str, reason: str) -> AssertionResult:
+        return AssertionResult(
+            text=text,
+            passed=False,
+            evidence=f"Snapshot evidence unavailable ({reason}); assertion skipped, not failed",
+            method=method,
+            skipped=True,
+            evidence_source="snapshot",
+        )
+
+    def _snap_structured_skipped(self, assertion: StructuredAssertion, reason: str) -> AssertionResult:
+        return self._snap_skipped_result(assertion_text(assertion), f"structured:{assertion.type}", reason)
+
+    def _snap_no_log_evidence(self, output_dir: Path, agent_output: str = "") -> bool:
+        """True in snapshot mode when no persisted log evidence exists at all."""
+        if self.snapshot is None:
+            return False
+        if agent_output.strip():
+            return False
+        return not any((output_dir / name).exists() for name in ("stdout.log", "stderr.log"))
+
+    def _snap_path_error(self, assertion: StructuredAssertion) -> AssertionResult | None:
+        if not assertion.path:
+            return self._structured_result(assertion, False, "Structured assertion requires 'path'")
+        rel = Path(assertion.path)
+        if rel.is_absolute() or ".." in rel.parts:
+            return self._structured_result(assertion, False, f"Path must be relative and stay inside workspace: {rel}")
+        return None
 
     def grade(
         self,
@@ -277,6 +353,13 @@ class DeterministicGrader:
         for assertion in assertions:
             result = self._check_assertion(assertion, output_dir, agent_output, workspace, should_trigger, diff)
             results.append(result)
+        if self.snapshot is not None:
+            for result in results:
+                if result.evidence_source == "live" and not result.skipped:
+                    if "agent output" in result.evidence.lower() or result.evidence == "Output is valid JSON":
+                        result.evidence_source = "log"
+                    else:
+                        result.evidence_source = _snapshot_evidence_source(result.method)
         return results
 
     def check_one(
@@ -312,6 +395,10 @@ class DeterministicGrader:
         if pre is not None and post is not None:
             return pre, post
 
+        if self.snapshot is not None:
+            # Snapshot mode never captures live git state.
+            return pre, post
+
         if workspace is None:
             workspace = self._resolve_workspace(output_dir, None)
 
@@ -336,6 +423,21 @@ class DeterministicGrader:
             return self._check_structured_assertion(structured, output_dir, agent_output, workspace)
 
         method = classify_assertion(assertion)
+
+        if (
+            self.snapshot is not None
+            and method in {"git-branch", "git-commit", "pushed", "pr-created"}
+            and (self.pre_state is None or self.post_state is None)
+        ):
+            # No recorded states: evidence unavailable, skip (never fabricate).
+            return AssertionResult(
+                text=assertion_text(assertion),
+                passed=False,
+                evidence="Snapshot git-state evidence unavailable; assertion skipped, not failed",
+                method=method,
+                skipped=True,
+                evidence_source="git-state",
+            )
 
         if method == "git-branch":
             return self._check_git_branch(assertion, diff, should_trigger)
@@ -436,6 +538,11 @@ class DeterministicGrader:
             evidence=evidence,
             method=f"structured:{assertion.type}",
         )
+
+    def _snap_structured_result(self, assertion: StructuredAssertion, passed: bool, evidence: str) -> AssertionResult:
+        result = self._structured_result(assertion, passed, evidence)
+        result.evidence_source = "snapshot"
+        return result
 
     def _structured_workspace_path(
         self, assertion: StructuredAssertion, output_dir: Path, workspace: Path | None
@@ -551,6 +658,19 @@ class DeterministicGrader:
         workspace: Path | None,
         expected: bool,
     ) -> AssertionResult:
+        if self.snapshot is not None:
+            path_error = self._snap_path_error(assertion)
+            if path_error is not None:
+                return path_error
+            post_map = self._snap_listing_map("post")
+            exists = assertion.path in post_map  # type: ignore[operator]
+            if not exists and self._snap_listing_truncated("post"):
+                return self._snap_structured_skipped(assertion, "listing_truncated")
+            if exists == expected:
+                verb = "exists" if expected else "does not exist"
+                return self._snap_structured_result(assertion, True, f"{Path(assertion.path).name} {verb}")  # type: ignore[arg-type]
+            verb = "exists" if exists else "does not exist"
+            return self._snap_structured_result(assertion, False, f"{assertion.path} {verb}")
         _ws, path, error = self._structured_workspace_path(assertion, output_dir, workspace)
         if error:
             return error
@@ -582,6 +702,36 @@ class DeterministicGrader:
             evidence = "Pattern found in agent output" if found else "Pattern not found in agent output"
             return self._structured_result(assertion, False, evidence)
 
+        if self.snapshot is not None:
+            path_error = self._snap_path_error(assertion)
+            if path_error is not None:
+                return path_error
+            assert assertion.path is not None
+            text, reason = self._snap_text(assertion.path)
+            if text is None:
+                # Explicitly skipped at capture (too_large, secret, …):
+                # evidence unavailable, so skipped — never pass/fail.
+                # "missing"/"not_captured" fall through to the
+                # deleted-vs-unavailable split below (a file the agent
+                # deleted is a decisive absence, not missing evidence).
+                if reason not in (None, "not_captured", "missing"):
+                    return self._snap_structured_skipped(assertion, reason)
+                # A file absent from the post listing was deleted by the
+                # agent: for file_not_contains that is decisive (absent),
+                # for file_contains it is a real failure, not missing evidence.
+                post_map = self._snap_listing_map("post")
+                if assertion.path not in post_map and not self._snap_listing_truncated("post"):
+                    if expected:
+                        return self._snap_structured_result(assertion, False, f"File not found: {assertion.path}")
+                    return self._snap_structured_result(assertion, True, f"Pattern absent from {assertion.path}")
+                return self._snap_structured_skipped(assertion, reason or "not_captured")
+            found = assertion.contains.lower() in text.lower()
+            if found == expected:
+                evidence = f"Pattern found in {assertion.path}" if found else f"Pattern absent from {assertion.path}"
+                return self._snap_structured_result(assertion, True, evidence)
+            evidence = f"Pattern found in {assertion.path}" if found else f"Pattern not found in {assertion.path}"
+            return self._snap_structured_result(assertion, False, evidence)
+
         _ws, path, error = self._structured_workspace_path(assertion, output_dir, workspace)
         if error:
             return error
@@ -605,6 +755,34 @@ class DeterministicGrader:
         output_dir: Path,
         workspace: Path | None,
     ) -> AssertionResult:
+        if self.snapshot is not None:
+            path_error = self._snap_path_error(assertion)
+            if path_error is not None:
+                return path_error
+            assert assertion.path is not None
+            pre_entry = self._snap_listing_map("pre").get(assertion.path)
+            post_entry = self._snap_listing_map("post").get(assertion.path)
+            if pre_entry is None or post_entry is None:
+                if self._snap_listing_truncated("pre") or self._snap_listing_truncated("post"):
+                    return self._snap_structured_skipped(assertion, "listing_truncated")
+                # Absent on exactly one side means created/deleted: changed.
+                if (pre_entry is None) != (post_entry is None):
+                    return self._snap_structured_result(
+                        assertion, False, f"Change detected for {assertion.path} (created or deleted)"
+                    )
+                return self._snap_structured_skipped(assertion, "not_in_listing")
+            if pre_entry == post_entry:
+                return self._snap_structured_result(assertion, True, f"No change detected for {assertion.path}")
+            pre_sha, post_sha = pre_entry.get("sha256"), post_entry.get("sha256")
+            if pre_entry.get("size") != post_entry.get("size"):
+                return self._snap_structured_result(assertion, False, f"Content changed for {assertion.path}")
+            if pre_entry.get("type") == "symlink" and pre_entry.get("target") != post_entry.get("target"):
+                return self._snap_structured_result(assertion, False, f"Content changed for {assertion.path}")
+            if pre_sha and post_sha:
+                if pre_sha == post_sha:
+                    return self._snap_structured_result(assertion, True, f"No change detected for {assertion.path}")
+                return self._snap_structured_result(assertion, False, f"Content changed for {assertion.path}")
+            return self._snap_structured_skipped(assertion, "hash_unavailable")
         ws, path, error = self._structured_workspace_path(assertion, output_dir, workspace)
         if error:
             return error
@@ -650,6 +828,8 @@ class DeterministicGrader:
     ) -> AssertionResult:
         if not assertion.command:
             return self._structured_result(assertion, False, "Structured assertion requires 'command'")
+        if self._snap_no_log_evidence(output_dir):
+            return self._snap_structured_skipped(assertion, "logs_unavailable")
         found, evidence = self._command_found(output_dir, assertion.command)
         if found == expected:
             return self._structured_result(assertion, True, evidence)
@@ -658,6 +838,8 @@ class DeterministicGrader:
     def _check_structured_tests_pass(
         self, assertion: StructuredAssertion, output_dir: Path, agent_output: str
     ) -> AssertionResult:
+        if self._snap_no_log_evidence(output_dir, agent_output):
+            return self._snap_structured_skipped(assertion, "logs_unavailable")
         logs = self._combined_logs(output_dir, agent_output)
         logs_lower = logs.lower()
         if assertion.command and assertion.command.lower() not in logs_lower:
@@ -727,6 +909,25 @@ class DeterministicGrader:
     def _check_structured_git_clean(
         self, assertion: StructuredAssertion, output_dir: Path, workspace: Path | None
     ) -> AssertionResult:
+        if self.snapshot is not None:
+            if self.pre_state is None or self.post_state is None:
+                result = self._snap_structured_skipped(assertion, "git_state_unavailable")
+                result.evidence_source = "git-state"
+                return result
+            # Premise-dirty stays meaningful: clean means the recorded
+            # post-run porcelain matches the recorded pre-run porcelain.
+            result = self._structured_result(
+                assertion,
+                sorted(self.post_state.status_porcelain) == sorted(self.pre_state.status_porcelain),
+                "",
+            )
+            result.evidence_source = "git-state"
+            result.evidence = (
+                "Workspace porcelain matches pre-run state"
+                if result.passed
+                else f"Workspace changed vs pre-run state: {self.post_state.status_porcelain}"
+            )
+            return result
         ws = self._resolve_workspace(output_dir, workspace)
         if not ws.exists():
             return self._structured_result(assertion, False, "Workspace not available")
@@ -751,6 +952,20 @@ class DeterministicGrader:
         agent_output: str,
         workspace: Path | None,
     ) -> tuple[Any, AssertionResult | None]:
+        if assertion.path and self.snapshot is not None:
+            path_error = self._snap_path_error(assertion)
+            if path_error is not None:
+                return None, path_error
+            assert assertion.path is not None
+            text, reason = self._snap_text(assertion.path)
+            if text is None:
+                return None, self._snap_structured_skipped(assertion, reason or "not_captured")
+            try:
+                return json.loads(text), None
+            except json.JSONDecodeError as e:
+                return None, self._snap_structured_result(
+                    assertion, False, f"Could not parse JSON from {assertion.path}: {e}"
+                )
         if assertion.path:
             _ws, path, error = self._structured_workspace_path(assertion, output_dir, workspace)
             if error:
@@ -780,6 +995,18 @@ class DeterministicGrader:
     ) -> AssertionResult:
         if not assertion.json_path:
             return self._structured_result(assertion, False, "Structured assertion requires 'json_path'")
+        if self.snapshot is not None and assertion.path:
+            # Decisive absence (mirrors file_contains): a file deleted by
+            # the agent is absent evidence, not unavailable evidence.
+            _text, reason = self._snap_text(assertion.path)
+            if _text is None and reason in (None, "missing", "not_captured"):
+                post_map = self._snap_listing_map("post")
+                if assertion.path not in post_map and not self._snap_listing_truncated("post"):
+                    if expected:
+                        return self._snap_structured_result(assertion, False, f"File not found: {assertion.path}")
+                    return self._snap_structured_result(
+                        assertion, True, f"JSON path absent at {assertion.path!r} (file absent)"
+                    )
         data, error = self._load_json_source(assertion, output_dir, agent_output, workspace)
         if error:
             return error
@@ -820,6 +1047,35 @@ class DeterministicGrader:
                 if "." in w and "/" not in w:
                     patterns.append(w)
 
+        if self.snapshot is not None:
+            import fnmatch as _fnmatch
+
+            if not patterns:
+                return self._snap_skipped_result(assertion, "deterministic", "no_pattern")
+            post_paths = sorted(self._snap_listing_map("post").keys())
+            for pattern in patterns:
+                for path in post_paths:
+                    if (
+                        _fnmatch.fnmatchcase(path, pattern)
+                        or _fnmatch.fnmatchcase(Path(path).name, pattern)
+                        or path.endswith("/" + pattern)
+                        or Path(path).name == pattern
+                    ):
+                        return AssertionResult(
+                            text=assertion,
+                            passed=True,
+                            evidence=f"Found in snapshot listing: {path}",
+                            evidence_source="snapshot",
+                        )
+            if self._snap_listing_truncated("post"):
+                return self._snap_skipped_result(assertion, "deterministic", "listing_truncated")
+            return AssertionResult(
+                text=assertion,
+                passed=False,
+                evidence=f"File not found in snapshot listing. Searched for: {patterns}",
+                evidence_source="snapshot",
+            )
+
         if not ws.exists():
             return AssertionResult(
                 text=assertion,
@@ -843,6 +1099,8 @@ class DeterministicGrader:
         )
 
     def _check_command_ran(self, assertion: str, output_dir: Path) -> AssertionResult:
+        if self._snap_no_log_evidence(output_dir):
+            return self._snap_skipped_result(assertion, "command-ran", "logs_unavailable")
         commands_to_check = []
         for cmd in ["npm", "git", "python", "cargo", "go", "yarn", "pnpm"]:
             if cmd in assertion.lower():
@@ -924,6 +1182,37 @@ class DeterministicGrader:
             return AssertionResult(text=assertion, passed=True, evidence="Output is valid JSON")
         except json.JSONDecodeError:
             pass
+
+        if self.snapshot is not None:
+            for entry in self._snap_manifest().get("files", []):
+                if not str(entry.get("path", "")).endswith(".json"):
+                    continue
+                text, _reason = self._snap_text(str(entry["path"]))
+                if text is None:
+                    continue
+                try:
+                    json.loads(text)
+                    return AssertionResult(
+                        text=assertion,
+                        passed=True,
+                        evidence=f"Found valid JSON: {entry['path']}",
+                        evidence_source="snapshot",
+                    )
+                except json.JSONDecodeError:
+                    continue
+            skipped_json = [
+                s for s in self._snap_manifest().get("skipped", []) if str(s.get("path", "")).endswith(".json")
+            ]
+            if skipped_json:
+                return self._snap_skipped_result(
+                    assertion, "deterministic", str(skipped_json[0].get("reason") or "not_captured")
+                )
+            return AssertionResult(
+                text=assertion,
+                passed=False,
+                evidence="No valid JSON found in snapshot",
+                evidence_source="snapshot",
+            )
 
         ws = self._resolve_workspace(output_dir, workspace)
         if not ws.exists():
@@ -1109,7 +1398,9 @@ class DeterministicGrader:
 
         source_repo = self._source_repo_from_meta(output_dir)
         live_pr: Optional[dict] = None
-        if source_repo and eval_branch:
+        # Snapshot mode grades from recorded state only; live gh
+        # corroboration is disabled (the remote may have changed since).
+        if source_repo and eval_branch and self.snapshot is None:
             live_pr = _fetch_pr_for_branch(eval_branch, source_repo)
 
         if inverted:
@@ -1525,6 +1816,45 @@ class LLMGrader:
                     parts.append(part_text or "")
         return "".join(parts), ", ".join(diagnostic_parts)
 
+    def _snapshot_judge_context(self, snapshot: dict) -> tuple[str, str]:
+        """Judge listing/contents from a regrade snapshot (workspace gone).
+
+        Mirrors the live judge inputs: excluded dirs and symlinks are
+        filtered from the listing, and contents take the first 10
+        workspace files (then the 4096-byte filter), so regrade flips are
+        attributable to the judge, not to different context selection.
+        """
+        listing = snapshot.get("listing") or {}
+        entries = [
+            e
+            for e in listing.get("post", [])
+            if isinstance(e, dict)
+            and e.get("type") != "symlink"
+            and Path(str(e.get("path", ""))).parts[:1] not in ([],)
+            and str(e.get("path", "")).split("/")[0] not in self._EXCLUDED_DIRS
+        ]
+        lines = [f"{str(e.get('path'))!r} ({e.get('size', 0)} bytes)" for e in entries[:50]]
+        file_listing = "\n".join(lines) if lines else "(empty workspace)"
+        manifest = snapshot.get("manifest") or {}
+        files_root = (snapshot["dir"] / "files").resolve(strict=False)
+        sections = []
+        candidates = sorted(manifest.get("files", []), key=lambda f: str(f.get("path")))
+        candidates = [f for f in candidates if str(f.get("path", "")).split("/")[0] not in self._EXCLUDED_DIRS]
+        for entry in candidates[:10]:
+            rel = str(entry.get("path"))
+            if int(entry.get("size") or 0) > 4096:
+                continue
+            path = snapshot["dir"] / "files" / rel
+            if not path.resolve(strict=False).is_relative_to(files_root):
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            sections.append(f"### {rel!r}\n```\n{content}\n```")
+        file_contents = "\n\n".join(sections) if sections else "(no readable files)"
+        return file_listing, file_contents
+
     def grade(
         self,
         assertions: list[str],
@@ -1532,13 +1862,17 @@ class LLMGrader:
         output_dir: Path,
         expected_output: str,
         workspace: Path | None = None,
+        snapshot: dict | None = None,
     ) -> list[AssertionResult]:
         if not assertions:
             return []
 
-        workspace = _resolve_workspace_path(output_dir, workspace)
-        file_listing = self._list_workspace_files(workspace)
-        file_contents = self._read_workspace_files(workspace)
+        if snapshot is not None:
+            file_listing, file_contents = self._snapshot_judge_context(snapshot)
+        else:
+            workspace = _resolve_workspace_path(output_dir, workspace)
+            file_listing = self._list_workspace_files(workspace)
+            file_contents = self._read_workspace_files(workspace)
 
         try:
             results, missing = self._grade_attempt(
@@ -1793,8 +2127,9 @@ def grade_assertions(
     pre_state: GitStateSnapshot | None = None,
     post_state: GitStateSnapshot | None = None,
     should_trigger: bool = True,
+    snapshot: dict | None = None,
 ) -> GradingResult:
-    det_grader = DeterministicGrader(pre_state=pre_state, post_state=post_state)
+    det_grader = DeterministicGrader(pre_state=pre_state, post_state=post_state, snapshot=snapshot)
     det_results = det_grader.grade(
         assertions, output_dir, agent_output, workspace=workspace, should_trigger=should_trigger
     )
@@ -1805,8 +2140,11 @@ def grade_assertions(
     if undetermined and llm_grader:
         undetermined_texts = [r.text for r in undetermined]
         llm_results = llm_grader.grade(
-            undetermined_texts, agent_output, output_dir, expected_output, workspace=workspace
+            undetermined_texts, agent_output, output_dir, expected_output, workspace=workspace, snapshot=snapshot
         )
+        if snapshot is not None:
+            for result in llm_results:
+                result.evidence_source = "log" if result.skipped else "snapshot"
         all_results = determined + llm_results
     elif undetermined:
         # No LLM grader available: skip these assertions instead of failing
@@ -1821,6 +2159,7 @@ def grade_assertions(
                 ),
                 method="skipped",
                 skipped=True,
+                evidence_source=("snapshot" if snapshot is not None else "live"),
             )
             for r in undetermined
         ]

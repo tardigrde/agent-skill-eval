@@ -236,6 +236,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
             "model": options.grader_model,
             "base_url": options.grader_base_url,
             "api": options.grader_api,
+            "key_file": str(options.grader_key_file) if options.grader_key_file else None,
             "allowed_models": list(options.grader_allowed_models) if options.grader_allowed_models else None,
         },
     }
