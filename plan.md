@@ -3,7 +3,7 @@
 Status: implemented 2026-12-14 as a stacked PR series on v0.17.2
 (#41 Phase 0, #42 Phase 1, #43–#44 Phase 2, #45 Phase 5/6, #46 Phase 4,
 #47 Phase 3 item 21 + this file). Each PR was adversarially reviewed and
-fixed before moving on; the full suite (617 tests) passes and live
+fixed before moving on; the full suite (622 tests) passes and live
 Meta-API runs verified the grader/reporting paths.
 Author input: three full-suite runs (runs 1–3, both agents), two rounds of
 10-subagent reviews each.
