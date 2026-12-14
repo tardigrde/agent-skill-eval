@@ -196,10 +196,10 @@ class RunMeta(BaseModel):
     # default also covers legacy artifacts written before this field
     # existed), "harbor" for container runs.
     backend: str = "native"
-    # Where the recorded model came from: "explicit" (--agent-model),
-    # "cli-default" (a harness default ASE knows it applied), or "unknown"
-    # (the CLI's own local config decided; ASE cannot see it). Legacy
-    # artifacts have None.
+    # Where the recorded model came from: "explicit" (--agent-model) or
+    # "unknown" (the CLI's own local config decided; ASE cannot see it).
+    # "cli-default" is reserved for a harness default ASE itself applied;
+    # no current harness emits it. Legacy artifacts have None.
     model_source: Optional[str] = None
     # UTC start time of this run (ISO 8601). None on legacy artifacts.
     started_at: Optional[str] = None
@@ -425,8 +425,10 @@ class PairedAgentStats(BaseModel):
 
     Means are equal-weight over cases (mean of per-case deltas), never
     pooled over runs, so a case with more completed runs cannot dominate.
-    Below ``inferential_min_cases`` cases no interval is emitted: counts
-    and delta vectors only (item 11).
+    Headline means and win/loss/tie counts cover positive cases only;
+    negative-control deltas live in ``by_trigger_class`` and are never
+    pooled into the headline. Below ``inferential_min_cases`` cases no
+    interval is emitted: counts and delta vectors only (item 11).
     """
 
     agent: str
@@ -441,10 +443,11 @@ class PairedAgentStats(BaseModel):
     # Stratified equal-weight deltas:
     # {"positive": {...}, "negative_control": {...}} by should_trigger.
     by_trigger_class: dict[str, dict] = Field(default_factory=dict)
-    # {"deterministic": {...}, "llm": {...}} from assertion methods.
+    # {"deterministic": {...}, "llm": {...}, "unknown": {...}} positive cases.
     by_method: dict[str, dict] = Field(default_factory=dict)
     # False-trigger lower bound on negative-control with-skill runs:
-    # invoked/(invoked+not_invoked) plus the unknown share (None telemetry).
+    # invoked/total (unknown telemetry counts in the denominator), plus
+    # the unknown share separately.
     false_trigger_lower_bound: Optional[float] = None
     skill_invoked_unknown_share: Optional[float] = None
     inferential_enabled: bool = False

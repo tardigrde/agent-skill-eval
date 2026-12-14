@@ -370,6 +370,16 @@ def build_summary_from_artifacts(iteration_dir: Path) -> Optional[dict]:
     if not eval_dirs:
         return None
 
+    # should_trigger lives on the eval case (evals_meta.json), not run_meta.
+    trigger_by_eval: dict[str, bool] = {}
+    evals_meta_path = iteration_dir / "evals_meta.json"
+    if evals_meta_path.exists():
+        try:
+            for case in json.loads(evals_meta_path.read_text()).get("evals", []):
+                trigger_by_eval[str(case.get("id"))] = bool(case.get("should_trigger", True))
+        except (OSError, json.JSONDecodeError):
+            trigger_by_eval = {}
+
     results: dict[str, dict] = {}
     for eval_dir in eval_dirs:
         for agent_dir in sorted(p for p in eval_dir.iterdir() if p.is_dir()):
@@ -405,7 +415,10 @@ def build_summary_from_artifacts(iteration_dir: Path) -> Optional[dict]:
                     "skill_invoked": meta.get("skill_invoked"),
                     "skill_invocation_evidence": meta.get("skill_invocation_evidence"),
                     "backend": meta.get("backend") or "native",
-                    "should_trigger": meta.get("should_trigger", True),
+                    "should_trigger": trigger_by_eval.get(
+                        str(meta.get("eval_id", eval_dir.name[len("eval-") :])),
+                        meta.get("should_trigger", True),
+                    ),
                 }
 
     if not results:

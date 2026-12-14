@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent_skill_eval.cli import _print_markdown_report, _run_all_rows
+from agent_skill_eval.cli import _print_html_report, _print_markdown_report, _print_table_report, _run_all_rows
 from agent_skill_eval.models import AgentType, EvalCase, EvalSuite
 from agent_skill_eval.runner import compute_benchmark
 from agent_skill_eval.validation import skill_rule_gap_warnings
@@ -105,13 +105,13 @@ class TestPaired:
         assert cases["B"].delta == pytest.approx(1.0)
         assert cases["C"].delta == pytest.approx(0.0)
 
-        # Wins/losses/ties by per-case rate delta sign.
-        assert (paired.wins, paired.losses, paired.ties) == (2, 0, 1)
-        # Equal-case-weight mean of case deltas: (0.25 + 1.0 + 0.0) / 3.
-        assert paired.mean_case_delta == pytest.approx(1.25 / 3, abs=0.001)
-        # Errors-as-fail: case B with-rate becomes 1.0 / (1 run + 1 error) = 0.5,
-        # so its delta is 0.5 and the mean is (0.25 + 0.5 + 0.0) / 3.
-        assert paired.errors_as_fail_mean_case_delta == pytest.approx(0.75 / 3, abs=0.001)
+        # Wins/losses/ties cover positive cases only (negative case C tie excluded).
+        assert (paired.wins, paired.losses, paired.ties) == (2, 0, 0)
+        # Equal-case-weight positive mean: (0.25 + 1.0) / 2.
+        assert paired.mean_case_delta == pytest.approx(0.625)
+        # Errors-as-fail over the same positive case set: case B with-rate
+        # becomes 1.0 / (1 run + 1 error) = 0.5, so (0.25 + 0.5) / 2.
+        assert paired.errors_as_fail_mean_case_delta == pytest.approx(0.375)
 
         positive = paired.by_trigger_class["positive"]
         negative = paired.by_trigger_class["negative_control"]
@@ -123,8 +123,9 @@ class TestPaired:
         assert paired.by_method["llm"]["mean_case_delta"] == pytest.approx(1.0)
         assert paired.by_method["deterministic"]["cases"] >= 2
 
-        # False-trigger lower bound over known negative with-skill runs: 1/2.
-        assert paired.false_trigger_lower_bound == pytest.approx(0.5)
+        # False-trigger lower bound: invoked/total (1 invoked of 3 runs;
+        # the unknown counts in the denominator), unknown share separately.
+        assert paired.false_trigger_lower_bound == pytest.approx(1 / 3, abs=0.001)
         assert paired.skill_invoked_unknown_share == pytest.approx(1 / 3, abs=0.001)
 
     def test_no_inferential_below_20_cases(self):
@@ -142,7 +143,7 @@ class TestPaired:
         bench = compute_benchmark(results, [AgentType.OPENCODE], True)
         paired = bench.paired["opencode"]
         assert paired.inferential_enabled is True
-        assert paired.inferential_method == "case_cluster_bootstrap"
+        assert paired.inferential_method == "case_bootstrap"
         assert paired.mean_case_delta_ci_low == pytest.approx(0.5)
         assert paired.mean_case_delta_ci_high == pytest.approx(0.5)
 
@@ -175,6 +176,19 @@ class TestRunAllRows:
         assert row["skipped"] == 1
         assert row["cases"] == 3
 
+    def test_plan_only_has_no_phantom_incomplete(self):
+        manifest = {
+            "agents": ["opencode"],
+            "runs": 3,
+            "baseline": True,
+            "plan_only": True,
+            "suites": [{"skill": "demo", "status": "planned", "planned_cases": 2, "summary": {}}],
+        }
+        (row,) = _run_all_rows(manifest)
+        assert row["planned"] == 12
+        assert row["completed"] == 0
+        assert row["incomplete"] == 0
+
 
 class TestReportDeltaFirst:
     def test_markdown_delta_before_table(self, capsys):
@@ -183,6 +197,19 @@ class TestReportDeltaFirst:
         out = capsys.readouterr().out
         assert out.index("Delta (with_skill") < out.index("| Configuration |")
         assert "paired case-mean" in out
+
+    def test_html_delta_before_table(self, capsys):
+        bench = compute_benchmark(_results(), [AgentType.OPENCODE], True)
+        _print_html_report("iteration-1", bench.model_dump(), {})
+        out = capsys.readouterr().out
+        assert out.index("Delta (with_skill") < out.index("<table>")
+        assert "paired case-mean" in out
+
+    def test_table_delta_before_table(self, capsys):
+        bench = compute_benchmark(_results(), [AgentType.OPENCODE], True)
+        _print_table_report("iteration-1", bench.model_dump(), {})
+        out = capsys.readouterr().out
+        assert out.index("Delta (with_skill") < out.index("Results Summary")
 
 
 class TestStrictAudit:

@@ -206,26 +206,75 @@ _RULE_STOPWORDS = {
 }
 
 
+def _rule_tokens(text: str) -> set[str]:
+    """Content tokens (len>=4, lightly singularized) for rule matching."""
+    tokens = set()
+    for word in re.findall(r"[a-z0-9_]{4,}", text.lower()):
+        if word in _RULE_STOPWORDS:
+            continue
+        if word.endswith("ies") and len(word) > 4:
+            word = word[:-3] + "y"
+        elif word.endswith("es") and len(word) > 4:
+            word = word[:-2]
+        elif word.endswith("s") and len(word) > 4:
+            word = word[:-1]
+        tokens.add(word)
+    return tokens
+
+
+def _rule_units(skill_text: str) -> list[str]:
+    """Logical rule lines: frontmatter/fences skipped, wrapped lines joined."""
+    units: list[str] = []
+    buffer = ""
+    in_frontmatter = skill_text.startswith("---")
+    in_fence = False
+    for index, raw_line in enumerate(skill_text.splitlines()):
+        stripped = raw_line.strip()
+        if index == 0 and in_frontmatter:
+            continue
+        if in_frontmatter:
+            if stripped.startswith("---"):
+                in_frontmatter = False
+            continue
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        line = stripped.lstrip("#>-* ").strip()
+        if not line:
+            if buffer:
+                units.append(buffer)
+                buffer = ""
+            continue
+        buffer = f"{buffer} {line}".strip()
+        if buffer.endswith((".", ":", ";")):
+            units.append(buffer)
+            buffer = ""
+    if buffer:
+        units.append(buffer)
+    return units
+
+
 def skill_rule_gap_warnings(skill_text: str, suite: EvalSuite) -> list[str]:
     """Heuristic audit: normative SKILL.md rules with no matching assertion.
 
-    A rule line (containing must/never/always/…) counts as covered when any
-    assertion text shares at least two of its content keywords. This is a
-    low-signal smoke check, not proof of coverage — hence a single summary
-    warning rather than per-rule errors.
+    A rule unit (containing must/never/always/…) counts as covered when any
+    assertion text shares at least two of its content tokens (whole-word,
+    lightly singularized). This is a low-signal smoke check, not proof of
+    coverage — hence a single summary warning rather than per-rule errors.
     """
-    assertion_texts = [assertion_text(a).lower() for case in suite.evals for a in case.assertions]
-    if not assertion_texts:
+    assertion_token_sets = [_rule_tokens(assertion_text(a)) for case in suite.evals for a in case.assertions]
+    if not assertion_token_sets:
         return []
     gaps = 0
-    for raw_line in skill_text.splitlines():
-        line = raw_line.strip().lstrip("#>-* ").strip()
+    for line in _rule_units(skill_text):
         if len(line) < 20 or not _NORMATIVE_RE.search(line):
             continue
-        keywords = {word for word in re.findall(r"[a-z0-9_]{4,}", line.lower()) if word not in _RULE_STOPWORDS}
+        keywords = _rule_tokens(line)
         if len(keywords) < 2:
             continue
-        if not any(sum(1 for word in keywords if word in text) >= 2 for text in assertion_texts):
+        if not any(len(keywords & tokens) >= 2 for tokens in assertion_token_sets):
             gaps += 1
     if gaps:
         return [
@@ -256,11 +305,15 @@ def _strict_warnings(
             'suite has no skill_effect-tagged case; tag cases that measure skill effect with "skill_effect"'
         )
 
-    signatures: dict[tuple[str, ...], int] = {}
+    # Same assertion set under a different prompt/trigger mode is the
+    # canonical trigger-variation design, not duplication: signature
+    # includes prompt and trigger mode so only true repeats warn.
+    signatures: dict[tuple, int] = {}
     for eval_case in suite.evals:
         texts = tuple(sorted(assertion_text(a).strip().lower() for a in eval_case.assertions))
         if texts:
-            signatures[texts] = signatures.get(texts, 0) + 1
+            signature = (texts, eval_case.prompt, eval_case.force_skill_invocation, eval_case.should_trigger)
+            signatures[signature] = signatures.get(signature, 0) + 1
     duplicated = sum(1 for count in signatures.values() if count > 1)
     if duplicated:
         warnings.append(

@@ -1856,7 +1856,7 @@ def cleanup(
         if not workspace.exists():
             console.print(f"[yellow]Workspace directory not found: {workspace}[/yellow]")
             return
-        iteration_dirs = sorted(p for p in workspace.glob("*/iteration-*") if p.is_dir())
+        iteration_dirs = sorted((p for p in workspace.glob("*/iteration-*") if p.is_dir()), key=_iteration_suffix)
 
     if not iteration_dirs:
         console.print("[yellow]No iteration directories found[/yellow]")
@@ -2036,12 +2036,16 @@ def grade(
         results = _collect_results(workspace)
         agents = sorted({r.get("agent") for r in results.values() if r.get("agent") and r.get("agent") != "unknown"})
         agent_types = [AgentType(a) for a in agents if a in {t.value for t in AgentType}]
+        recorded_models = {
+            r.get("agent"): r.get("model") for r in results.values() if r.get("agent") and r.get("model")
+        }
         benchmark = compute_benchmark(
             results,
             agent_types,
             with_baseline=any(not r.get("with_skill", True) for r in results.values()),
             grader_model=grader["model"] or None,
             backend=meta.get("backend") if isinstance(meta.get("backend"), str) else None,
+            agent_models=recorded_models or None,
         )
         with open(workspace / "benchmark.json", "w", encoding="utf-8") as f:
             json.dump(benchmark.model_dump(), f, indent=2)
@@ -2103,6 +2107,7 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                 with_skill = "with_skill" in config_dir.parts
                 eval_id = _eval_id_for_dir(eval_dir)
                 skill_invoked = None
+                model = None
                 run_index = 1
                 if config_dir.name.startswith("run-"):
                     try:
@@ -2118,6 +2123,7 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                         side_effect_level = meta.get("side_effect_level", "local-only")
                         skill_hash = meta.get("skill_hash")
                         skill_invoked = meta.get("skill_invoked")
+                        model = meta.get("model")
                         run_index = int(meta.get("run_index") or run_index)
                     except (json.JSONDecodeError, ValueError):
                         console.print(f"  [yellow]Could not parse {meta_path}; marking agent as unknown[/yellow]")
@@ -2144,6 +2150,7 @@ def _collect_results(workspace: Path) -> dict[str, dict]:
                     "grading": grading,
                     "skill_invoked": skill_invoked,
                     "run_index": run_index,
+                    "model": model,
                     "should_trigger": trigger_by_eval.get(str(eval_id), True),
                 }
     return results
@@ -2781,7 +2788,9 @@ def _run_all_rows(manifest: dict, failures_only: bool = False) -> list[dict]:
             suite.get("planned_cases") or summary.get("planned_cases") or len(summary.get("eval_ids") or []) or 0
         )
         planned_runs = planned_cases * agent_count * runs_per_case * arms
-        incomplete = max(planned_runs - completed - errors - skipped, 0) if planned_runs else 0
+        # Plan-only manifests never attempted anything: incomplete stays 0.
+        executed = not manifest.get("plan_only") and status != "planned"
+        incomplete = max(planned_runs - completed - errors - skipped, 0) if planned_runs and executed else 0
         if failures_only and status in ("ok", "skipped") and not failed and not errors:
             continue
         rows.append(
@@ -2789,7 +2798,9 @@ def _run_all_rows(manifest: dict, failures_only: bool = False) -> list[dict]:
                 "skill": suite.get("skill", ""),
                 "status": status,
                 "cases": planned_cases,
-                "planned": planned_runs or planned_cases,
+                # Legacy manifests carry no planned count; fall back to
+                # completed so the column is not silently zero.
+                "planned": planned_runs or planned_cases or completed,
                 "completed": completed,
                 "failed": failed,
                 "errors": errors,
@@ -3645,15 +3656,43 @@ def compare(
             f"[yellow]Warning: skill hashes differ between iterations "
             f"({hash_a[:12]} vs {hash_b[:12]}). Deltas include skill content changes.[/yellow]"
         )
+
+    def _agent_models_for(n: int) -> dict[str, str]:
+        models: dict[str, str] = {}
+        for meta_path in sorted((workspace / f"iteration-{n}").rglob("run_meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            agent_name = str(meta.get("agent") or "")
+            model_name = meta.get("model")
+            if agent_name and isinstance(model_name, str) and model_name:
+                models.setdefault(agent_name, model_name)
+        return models
+
+    agent_models_a = _agent_models_for(iteration_a)
+    agent_models_b = _agent_models_for(iteration_b)
     if fmt != "json":
         # Trend gating (Phase 1 item 12): a trend across different agent
-        # configurations is not a trend. Warn when the config sets differ.
+        # configurations or models is not a trend. Warn when either differs.
         configs_a = set((benchmarks[iteration_a].get("run_summary") or {}).keys())
         configs_b = set((benchmarks[iteration_b].get("run_summary") or {}).keys())
         if configs_a != configs_b:
             console.print(
                 f"[yellow]Warning: agent configurations differ between iterations "
                 f"({sorted(configs_a)} vs {sorted(configs_b)}); treat this as a comparison, not a trend.[/yellow]"
+            )
+        shared_agents = set(agent_models_a) & set(agent_models_b)
+        changed_models = {
+            agent: (agent_models_a[agent], agent_models_b[agent])
+            for agent in shared_agents
+            if agent_models_a[agent] != agent_models_b[agent]
+        }
+        if changed_models:
+            detail = ", ".join(f"{agent}: {old} -> {new}" for agent, (old, new) in sorted(changed_models.items()))
+            console.print(
+                f"[yellow]Warning: agent models differ between iterations ({detail}); "
+                "treat this as a comparison, not a trend.[/yellow]"
             )
 
     rows = _compare_rows(benchmarks[iteration_a], benchmarks[iteration_b])
@@ -3675,6 +3714,8 @@ def compare(
         "iteration_b": iteration_b,
         "skill_hash_a": hash_a,
         "skill_hash_b": hash_b,
+        "agent_models_a": agent_models_a,
+        "agent_models_b": agent_models_b,
         "skill_size_a": size_a,
         "skill_size_b": size_b,
         "skill_size_delta": {
@@ -3947,10 +3988,25 @@ def validate(
         ),
     ),
     strict: bool = typer.Option(False, "--strict", help="Fail on low-signal eval suite design warnings"),
+    skill: Optional[Path] = typer.Option(
+        None,
+        "--skill",
+        "-s",
+        help="Optional skill directory; enables the SKILL.md rule-gap strict warning",
+    ),
 ):
     """Validate an evals.json file against the eval suite schema."""
+    skill_text = None
+    if skill is not None:
+        skill_md = skill / "SKILL.md"
+        if not skill_md.exists():
+            console.print(f"[red]SKILL.md not found in {skill}[/red]")
+            raise typer.Exit(1)
+        skill_text = skill_md.read_text(encoding="utf-8", errors="ignore")
     try:
-        _, report = load_and_validate_suite(evals, eval_ids=eval_ids, side_effect_levels=side_effect_levels)
+        _, report = load_and_validate_suite(
+            evals, eval_ids=eval_ids, side_effect_levels=side_effect_levels, skill_text=skill_text
+        )
     except EvalSuiteValidationError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)

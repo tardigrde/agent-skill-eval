@@ -281,6 +281,9 @@ def import_job(
     """Import one Harbor job and write the native per-run artifacts."""
     results: dict[str, dict[str, Any]] = {}
     counters: dict[tuple[str, str, bool], int] = {}
+    # Manifest is the should_trigger source for early errors (before the
+    # verifier case definition loads); negative cases stay negative.
+    trigger_by_case = {case.case_id: bool(case.should_trigger) for case in manifest.cases}
     trial_dirs = sorted(
         (path for path in job_dir.iterdir() if path.is_dir() and (path / "result.json").is_file()),
         key=lambda path: (str(_json(path / "result.json").get("started_at") or ""), path.name),
@@ -321,7 +324,7 @@ def import_job(
             "agent": agent,
             "with_skill": with_skill,
             "run_index": run_index,
-            "should_trigger": True,
+            "should_trigger": trigger_by_case.get(case_id, True),
         }
         if error:
             results[run_key] = {**identity, "error": error}
@@ -454,6 +457,7 @@ def import_job(
             tags=tags,
             backend="harbor",
             model_source=("explicit" if model else "unknown"),
+            started_at=result.get("started_at") if isinstance(result.get("started_at"), str) else None,
         )
 
         with open(config_dir / "run_meta.json", "w", encoding="utf-8") as handle:

@@ -984,13 +984,14 @@ def _method_case_deltas(with_runs: list[dict], without_runs: list[dict]) -> dict
     """Per-case assertion-pass-rate delta split by grading method."""
 
     def rates(runs: list[dict]) -> dict[str, Optional[float]]:
-        passed = {"llm": 0, "deterministic": 0}
-        graded = {"llm": 0, "deterministic": 0}
+        passed = {"llm": 0, "deterministic": 0, "unknown": 0}
+        graded = {"llm": 0, "deterministic": 0, "unknown": 0}
         for run in runs:
             for assertion in (run.get("grading") or {}).get("assertion_results", []):
                 if assertion.get("skipped"):
                     continue
-                group = "llm" if assertion.get("method") == "llm" else "deterministic"
+                method_name = assertion.get("method")
+                group = "llm" if method_name == "llm" else "unknown" if method_name == "unknown" else "deterministic"
                 graded[group] += 1
                 if assertion.get("passed"):
                     passed[group] += 1
@@ -1022,7 +1023,9 @@ def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedA
             case_id,
             {"with": [], "without": [], "errors_with": 0, "errors_without": 0, "should_trigger": True},
         )
-        bucket["should_trigger"] = bool(entry.get("should_trigger", True))
+        # False wins: a negative-control case must never be reclassified
+        # positive by an entry that lacks the flag (e.g. early Harbor errors).
+        bucket["should_trigger"] = bucket["should_trigger"] and bool(entry.get("should_trigger", True))
         arm = "with" if entry.get("with_skill") else "without"
         if "error" in entry:
             if not entry.get("skipped"):
@@ -1037,7 +1040,7 @@ def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedA
     full_deltas: list[float] = []
     eaf_deltas: list[float] = []
     eaf_full_deltas: list[float] = []
-    method_deltas: dict[str, list[float]] = {"deterministic": [], "llm": []}
+    method_deltas: dict[str, list[float]] = {"deterministic": [], "llm": [], "unknown": []}
     trigger_deltas: dict[str, list[float]] = {"positive": [], "negative_control": []}
     trigger_full: dict[str, list[float]] = {"positive": [], "negative_control": []}
     negative_invoked: list[Optional[bool]] = []
@@ -1105,26 +1108,31 @@ def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedA
                 full_delta=full_delta,
             )
         )
+        # Headline means are positive-case only (plan §1): negative-control
+        # deltas are reported in by_trigger_class, never pooled into the
+        # headline. Errors-as-fail uses the same case set as the primary.
+        is_positive = bool(bucket["should_trigger"])
         if delta is not None:
-            case_deltas.append(delta)
-            if delta > 1e-12:
-                wins += 1
-            elif delta < -1e-12:
-                losses += 1
-            else:
-                ties += 1
-            trigger = "positive" if bucket["should_trigger"] else "negative_control"
+            trigger = "positive" if is_positive else "negative_control"
             trigger_deltas[trigger].append(delta)
             if full_delta is not None:
                 trigger_full[trigger].append(full_delta)
-        if full_delta is not None:
-            full_deltas.append(full_delta)
-        if eaf_delta is not None:
-            eaf_deltas.append(eaf_delta)
-        if eaf_full_delta is not None:
-            eaf_full_deltas.append(eaf_full_delta)
-        for group, method_delta in _method_case_deltas(with_runs, without_runs).items():
-            method_deltas[group].append(method_delta)
+            if is_positive:
+                case_deltas.append(delta)
+                if delta > 1e-12:
+                    wins += 1
+                elif delta < -1e-12:
+                    losses += 1
+                else:
+                    ties += 1
+                if full_delta is not None:
+                    full_deltas.append(full_delta)
+                if eaf_delta is not None:
+                    eaf_deltas.append(eaf_delta)
+                if eaf_full_delta is not None:
+                    eaf_full_deltas.append(eaf_full_delta)
+                for group, method_delta in _method_case_deltas(with_runs, without_runs).items():
+                    method_deltas[group].append(method_delta)
         if not bucket["should_trigger"]:
             negative_invoked.extend(r.get("skill_invoked") for r in with_runs)
 
@@ -1138,11 +1146,14 @@ def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedA
     }
     by_method = {
         group: {"cases": len(method_deltas[group]), "mean_case_delta": _mean_or_none(method_deltas[group])}
-        for group in ("deterministic", "llm")
+        for group in ("deterministic", "llm", "unknown")
     }
 
+    # False-trigger lower bound (plan §1): invoked/total over ALL negative
+    # with-skill runs — unknowns count in the denominator (assumed not
+    # invoked), which is what makes it a lower bound.
     known_invoked = [v for v in negative_invoked if v is not None]
-    false_trigger = round(sum(1 for v in known_invoked if v) / len(known_invoked), 4) if known_invoked else None
+    false_trigger = round(sum(1 for v in known_invoked if v) / len(negative_invoked), 4) if negative_invoked else None
     unknown_share = round(1 - len(known_invoked) / len(negative_invoked), 4) if negative_invoked else None
 
     # Item 11: no inferential claims below INFERENTIAL_MIN_CASES cases.
@@ -1153,7 +1164,11 @@ def _compute_paired_agent(agent_value: str, results: dict[str, dict]) -> PairedA
         boot = _bootstrap_delta(case_deltas)
         if boot is not None:
             ci_low, ci_high = boot["low"], boot["high"]
-            inferential_method = "case_cluster_bootstrap"
+            # Case-resample bootstrap over the per-case deltas. Deviation
+            # from plan item 11's Newcombe-at-k=1: Newcombe targets the
+            # binary full-pass estimand, while this CI is for the
+            # assertion-mean delta; one bootstrap covers both k regimes.
+            inferential_method = "case_bootstrap"
 
     return PairedAgentStats(
         agent=agent_value,
