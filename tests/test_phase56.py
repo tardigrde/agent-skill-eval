@@ -46,6 +46,38 @@ class TestFieldRegistry:
             export_suite(evals_path=evals, skill_path=skill, out_dir=tmp_path / "out")
 
 
+class TestStageFilesRejected:
+    def test_stage_files_rejected_in_export(self, tmp_path):
+        skill = tmp_path / "demo"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: demo\ndescription: demo\n---\n\nBody.\n")
+        evals_dir = tmp_path / "evals"
+        (evals_dir / "files").mkdir(parents=True)
+        (evals_dir / "files" / "a.txt").write_text("a")
+        evals = evals_dir / "evals.json"
+        evals.write_text(
+            json.dumps(
+                {
+                    "skill_name": "demo",
+                    "evals": [
+                        {
+                            "id": "c1",
+                            "prompt": "p",
+                            "expected_output": "o",
+                            "files": ["files/a.txt"],
+                            "stage_files": True,
+                            "assertions": ["The output is not empty"],
+                        }
+                    ],
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="stage_files"):
+            export_suite(evals_path=evals, skill_path=skill, out_dir=tmp_path / "out")
+        assert HARBOR_FIELD_CLASSIFICATION["stage_files"] == "rejected"
+        assert HARBOR_FIELD_CLASSIFICATION["side_effect_contract"] == "supported"
+
+
 class TestSchemaStamps:
     def test_summary_stamped(self):
         summary = build_run_summary(
@@ -96,6 +128,54 @@ class TestOwnLayoutDiscovery:
         pairs = _skill_eval_pairs(tmp_path, suites, skills)
         ambiguous = [p for p in pairs if any("Ambiguous" in problem for problem in p["problems"])]
         assert ambiguous and ambiguous[0]["status"] == "problem"
+
+
+class TestAmbiguousLayoutFails:
+    def _ambiguous_root(self, tmp_path):
+        _write_skill(tmp_path / "a" / "one", "demo-skill")
+        _write_skill(tmp_path / "b" / "two", "demo-skill")
+        evals_dir = tmp_path / "examples" / "demo" / "evals"
+        evals_dir.mkdir(parents=True)
+        (evals_dir / "evals.json").write_text(
+            json.dumps(
+                {
+                    "skill_name": "demo-skill",
+                    "evals": [
+                        {
+                            "id": "c1",
+                            "prompt": "p",
+                            "expected_output": "o",
+                            "assertions": ["The output is not empty"],
+                        }
+                    ],
+                }
+            )
+        )
+        return tmp_path
+
+    def test_validate_all_fails_on_ambiguous(self, tmp_path):
+        root = self._ambiguous_root(tmp_path)
+        result = CliRunner().invoke(app, ["validate-all", "--root", str(root)])
+        assert result.exit_code == 1, result.output
+        assert "Ambiguous" in result.output
+
+    def test_run_all_plan_only_fails_on_ambiguous(self, tmp_path):
+        root = self._ambiguous_root(tmp_path)
+        result = CliRunner().invoke(
+            app,
+            [
+                "run-all",
+                "--root",
+                str(root),
+                "--plan-only",
+                "--agent",
+                "fake",
+                "--workspace",
+                str(tmp_path / "ws"),
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "Ambiguous" in result.output
 
 
 class TestHarborSandboxGate:

@@ -1080,9 +1080,17 @@ def run_all(
 
     suites = _discover_eval_suites(root)
     skills = _discover_skills(root)
-    pairs = [
-        pair for pair in _skill_eval_pairs(root, suites, skills) if pair["status"] == "paired" and pair["evals_path"]
-    ]
+    all_pairs = _skill_eval_pairs(root, suites, skills)
+    # Ambiguous/problem pairings are errors listing candidates — never
+    # silently dropped from the run.
+    problem_pairs = [pair for pair in all_pairs if pair["status"] == "problem"]
+    if problem_pairs:
+        for pair in problem_pairs:
+            console.print(
+                f"[red]Pairing problem for {pair.get('skill')}: {'; '.join(pair.get('problems') or [])}[/red]"
+            )
+        raise typer.Exit(1)
+    pairs = [pair for pair in all_pairs if pair["status"] == "paired" and pair["evals_path"]]
     changed_paths: list[str] = []
     if changed_only:
         try:
@@ -3313,15 +3321,27 @@ def _print_run_all_html(manifest_path: Path, manifest: dict, rows: list[dict]) -
     print("</body></html>")
 
 
+def _warn_schema_version(data: dict, label: str) -> None:
+    """Warn-only reader for stamped artifacts (missing = v0 legacy)."""
+    version = data.get("schema_version") if isinstance(data, dict) else None
+    if isinstance(version, int) and version > 1:
+        console.print(
+            f"[yellow]Warning: {label} schema_version={version} is newer than this build understands (1); "
+            "fields may be ignored.[/yellow]"
+        )
+
+
 def _load_run_all_manifest_file(manifest_path: Path) -> dict:
     if not manifest_path.exists():
         console.print(f"[red]Run-all manifest not found: {manifest_path}[/red]")
         raise typer.Exit(1)
     try:
-        return json.loads(manifest_path.read_text())
+        data = json.loads(manifest_path.read_text())
     except (json.JSONDecodeError, OSError) as e:
         console.print(f"[red]Could not read {manifest_path}: {e}[/red]")
         raise typer.Exit(1) from e
+    _warn_schema_version(data, "run-all manifest")
+    return data
 
 
 def _shell_command(args: list[str]) -> str:
@@ -3474,6 +3494,7 @@ def report(
         with open(benchmark_path, encoding="utf-8") as f:
             benchmark = json.load(f)
         summary = load_summary(iter_dir) or {}
+        _warn_schema_version(summary, f"summary for {iter_dir.name}")
 
         if fmt == "html":
             entries = list(_html_run_entries(iter_dir, failures_only=failures_only))
@@ -4387,6 +4408,13 @@ def validate_all(
     failure_details: list[tuple[str, str]] = []
     valid_skills: list[str] = []
     results: list[dict] = []
+    # Route through the shared pairing logic so split layouts pair by
+    # skill_name (and ambiguous pairings fail) exactly as in run-all.
+    pairs_by_rel = {
+        str(pair["evals_path"]): pair
+        for pair in _skill_eval_pairs(root, suites, _discover_skills(root))
+        if pair.get("evals_path")
+    }
     table = Table(title=f"Eval suite validation under {root}")
     table.add_column("Status", style="bold")
     table.add_column("Skill", style="cyan")
@@ -4408,7 +4436,7 @@ def validate_all(
             table.add_row("[red]fail[/red]", "-", rel, "-", "-", "-", message)
             continue
 
-        pair = _skill_eval_pair(root, path, skill_name=report.skill_name)
+        pair = pairs_by_rel.get(rel) or _skill_eval_pair(root, path, skill_name=report.skill_name)
         if pair["problems"]:
             failures += 1
             message = "; ".join(pair["problems"])
@@ -4628,23 +4656,35 @@ def _skill_eval_pairs(root: Path, suites: list[Path], skills: list[Path]) -> lis
     skills_by_name: dict[str, list[Path]] = {}
     for skill in skills:
         skill_dir = skill.parent
-        name = skill_dir.name
+        # Index BOTH names: a suite may use the directory name while the
+        # frontmatter name differs (or vice versa).
+        names = {skill_dir.name}
         try:
-            name = SkillInstaller(skill_dir).frontmatter_name()
+            names.add(SkillInstaller(skill_dir).frontmatter_name())
         except (OSError, ValueError):
             pass
-        skills_by_name.setdefault(name, []).append(skill)
+        for name in names:
+            skills_by_name.setdefault(name, []).append(skill)
+    claimed_skill_dirs: set[Path] = set()
     for row in rows:
         if row["status"] == "paired":
             continue
         candidates = skills_by_name.get(str(row.get("skill")), [])
         if len(candidates) == 1:
             matched = candidates[0].parent
+            claimed_skill_dirs.add(matched.resolve())
             row["status"] = "paired"
             row["skill_dir"] = str(matched.relative_to(root))
-            row["problems"] = [p for p in row.get("problems", []) if "Missing SKILL.md" not in p]
+            # The matched skill is authoritative: drop pairing problems
+            # that only described the old (wrong) neighboring directory.
+            row["problems"] = [
+                p
+                for p in row.get("problems", [])
+                if "Missing SKILL.md" not in p and "does not match skill directory" not in p
+            ]
         elif len(candidates) > 1:
             names = ", ".join(str(c.parent.relative_to(root)) for c in candidates)
+            claimed_skill_dirs.update(c.parent.resolve() for c in candidates)
             row["problems"] = [
                 *row.get("problems", []),
                 f"Ambiguous skill_name {row.get('skill')!r}: multiple skills match ({names})",
@@ -4652,6 +4692,7 @@ def _skill_eval_pairs(root: Path, suites: list[Path], skills: list[Path]) -> lis
             row["status"] = "problem"
     suite_dirs = {suite.parent.parent.resolve() for suite in suites}
     suite_dirs.update((root / row["skill_dir"]).resolve() for row in rows if row["status"] == "paired")
+    suite_dirs.update(claimed_skill_dirs)
     for skill in skills:
         skill_dir = skill.parent.resolve()
         if skill_dir not in suite_dirs:

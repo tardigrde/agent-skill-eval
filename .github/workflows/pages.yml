@@ -37,6 +37,7 @@ jobs:
       - name: Build site (strict)
         run: mkdocs build --strict
       - name: Generate llms.txt
+        continue-on-error: true
         run: |
           python3 - <<'PY'
           import os
@@ -54,8 +55,11 @@ jobs:
                   if isinstance(item, dict):
                       for title, value in item.items():
                           if isinstance(value, str):
-                              url = "" if value == "index.md" else value.removesuffix(".md") + "/"
-                              print(f"- [{title}]({base}{url})")
+                              if value.startswith(("http://", "https://")):
+                                  print(f"- [{title}]({value})")
+                              else:
+                                  url = "" if value == "index.md" else value.removesuffix(".md") + "/"
+                                  print(f"- [{title}]({base}{url})")
                           elif isinstance(value, list):
                               print(f"## {title}")
                               walk(value)
@@ -63,7 +67,6 @@ jobs:
           with open("site/llms.txt", "w", encoding="utf-8") as fh:
               fh.write("# agent-skill-eval\n\n")
               import contextlib
-              import sys
 
               with contextlib.redirect_stdout(fh):
                   walk(nav)

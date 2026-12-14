@@ -51,9 +51,14 @@ HARBOR_FIELD_CLASSIFICATION: dict[str, str] = {
     "assertions": "supported",
     "should_trigger": "supported",
     "force_skill_invocation": "supported",
-    "stage_files": "deferred",
+    # Fixtures are committed into the task image, so the staged-index
+    # premise cannot be expressed; silently dropping it would change
+    # case semantics (same defect class as uncommitted_files).
+    "stage_files": "rejected",
     "side_effect_level": "supported",
-    "side_effect_contract": "deferred",
+    # Split support: verifier grades the local part in-container, the
+    # host importer grades the remote part.
+    "side_effect_contract": "supported",
     "tags": "supported",
 }
 
@@ -175,6 +180,12 @@ def export_suite(
                 f"Case {case.id!r} uses uncommitted_files, which the Harbor backend does not support "
                 "(fixtures are committed into the task image; the dirty-workspace premise cannot be "
                 "expressed yet). Run it on the native backend, or remove uncommitted_files."
+            )
+        if case.stage_files:
+            raise ValueError(
+                f"Case {case.id!r} uses stage_files, which the Harbor backend does not support "
+                "(fixtures are committed into the task image; the staged-index premise cannot be "
+                "expressed). Run it on the native backend, or remove stage_files."
             )
 
     if out_dir.exists() and any(out_dir.iterdir()):
