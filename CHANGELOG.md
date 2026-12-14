@@ -6,6 +6,28 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.24.0 (2026-12-14)
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`82e7c24`](https://github.com/tardigrde/agent-skill-eval/commit/82e7c2479a885345b4ad51d17ee4c7c460bbbe57))
+
+### Features
+
+- **grader**: Phase 3 recorded state-diff in snapshot judge context
+  ([`bde79a6`](https://github.com/tardigrde/agent-skill-eval/commit/bde79a6782c12c2ed74356b70a3edd12b609d52b))
+
+Snapshot-mode judge prompts now include a capped deterministic summary of the recorded pre/post git
+  state diff (new branches, commits, PRs, changed files, eval-branch push state) inside the
+  untrusted listing block. Live-path judge inputs are unchanged. Second-judge audit is documented in
+  docs/grading.md (re-grade with a different --grader-model and compare deltas; deterministic
+  verdicts that move indicate evidence damage, not judge variance).
+
+Calibration (item 22) remains gated: no labeled corpus exists yet; Phase 2 regrade flips are the
+  collection mechanism going forward.
+
+
 ## v0.23.0 (2026-12-14)
 
 ### Continuous Integration
