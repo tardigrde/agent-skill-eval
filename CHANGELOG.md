@@ -6,6 +6,33 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.23.0 (2026-12-14)
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`826ebdc`](https://github.com/tardigrde/agent-skill-eval/commit/826ebdc60c5f6dce7ecca25fc41fe89474769d5e))
+
+### Features
+
+- **runner**: Phase 4 atomic writes, markers, scoped resume
+  ([`b628569`](https://github.com/tardigrde/agent-skill-eval/commit/b6285699b4593ea15f379360d13a7a39f8f6b121))
+
+Atomic writes (temp + fsync + os.replace, mode-preserving) for all
+  runner/summary/snapshot/Harbor/harness/analysis artifacts; redaction rewrites are atomic too. Each
+  completed run writes .complete.json last, carrying the full fingerprint: skill/eval-case hashes,
+  fixture content hashes, model, grader identity, source repo, reasoning effort, codex sandbox,
+  pricing hash, and hook commands. Iteration safety: completed or partial iterations refuse plain
+  reruns (also on Harbor via options.force); cross-backend resume is refused. The iteration lock now
+  covers every run and is released via try/finally. Resume skipping is keyed on actual eligibility
+  (pre-run hooks skip only when a run will really skip; post-run hooks skip when nothing executed),
+  resumed timing recomputes budget verdicts, and cleanup workspaces rebuild from recorded
+  trajectories. Workspace creation retries once on infra failure.
+
+Verified: 621 tests pass, including fixture-content and grader changes busting the resume
+  fingerprint.
+
+
 ## v0.22.0 (2026-12-14)
 
 ### Bug Fixes
