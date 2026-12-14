@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent_skill_eval.analysis import safe_eval_dir
+from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
 from agent_skill_eval.graders import (
     assertion_text,
     classify_assertion,
@@ -359,12 +360,15 @@ def import_job(
         # Write timing before grading: tests_pass reads timing.json for the
         # exit code. Also save the transcript so `grade` can re-judge without
         # rerunning the agent.
-        with open(config_dir / "timing.json", "w", encoding="utf-8") as handle:
-            json.dump(timing.model_dump(), handle, indent=2)
-        (output_dir / "output.txt").write_text(agent_output, encoding="utf-8")
-        with open(output_dir / "stdout.log", "w", encoding="utf-8") as handle:
-            for command in executed_commands(trajectory):
-                handle.write(json.dumps({"type": "command_execution", "command": command}) + "\n")
+        write_json_atomic(config_dir / "timing.json", timing.model_dump())
+        write_text_atomic(output_dir / "output.txt", agent_output)
+        write_text_atomic(
+            output_dir / "stdout.log",
+            "".join(
+                json.dumps({"type": "command_execution", "command": command}) + "\n"
+                for command in executed_commands(trajectory)
+            ),
+        )
 
         by_index: dict[int, AssertionResult] = {}
         for entry in details.get("assertions") or []:
@@ -460,11 +464,9 @@ def import_job(
             started_at=result.get("started_at") if isinstance(result.get("started_at"), str) else None,
         )
 
-        with open(config_dir / "run_meta.json", "w", encoding="utf-8") as handle:
-            json.dump(meta.model_dump(), handle, indent=2)
+        write_json_atomic(config_dir / "run_meta.json", meta.model_dump())
         grading_path = config_dir / "grading.json"
-        with open(grading_path, "w", encoding="utf-8") as handle:
-            json.dump(grading.model_dump(), handle, indent=2)
+        write_json_atomic(grading_path, grading.model_dump())
 
         if post_grade_commands:
             env = dict(hook_env or {})
@@ -482,26 +484,21 @@ def import_job(
                 }
             )
             grading, hook_records = apply_post_grade_hooks(post_grade_commands, env, grading)
-            with open(output_dir / "post_grade_hooks.json", "w", encoding="utf-8") as handle:
-                json.dump(hook_records, handle, indent=2)
+            write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
 
         grading = _budget_verdict(grading, budget_violations, budget)
-        with open(grading_path, "w", encoding="utf-8") as handle:
-            json.dump(grading.model_dump(), handle, indent=2)
+        write_json_atomic(grading_path, grading.model_dump())
         # Timing is rewritten: pricing and the budget flag were set above.
-        with open(config_dir / "timing.json", "w", encoding="utf-8") as handle:
-            json.dump(timing.model_dump(), handle, indent=2)
-        with open(output_dir / "harbor_trial.json", "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "job_dir": str(job_dir),
-                    "trial_dir": str(trial_dir),
-                    "task_dir_name": task_dir_name,
-                    "out_of_workspace": out_of_workspace,
-                },
-                handle,
-                indent=2,
-            )
+        write_json_atomic(config_dir / "timing.json", timing.model_dump())
+        write_json_atomic(
+            output_dir / "harbor_trial.json",
+            {
+                "job_dir": str(job_dir),
+                "trial_dir": str(trial_dir),
+                "task_dir_name": task_dir_name,
+                "out_of_workspace": out_of_workspace,
+            },
+        )
 
         results[run_key] = {
             "eval_id": case.get("case_id", case_id),

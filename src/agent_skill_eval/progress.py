@@ -19,13 +19,17 @@ from typing import Optional
 class ProgressLog:
     """Thread-safe JSONL event log (the runner grades runs concurrently)."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, append: bool = False):
         self.path = path
         self._lock = threading.Lock()
         self._start = time.time()
         # Start each run with a fresh file: progress is per-invocation
-        # state, unlike the cumulative result artifacts.
-        self.path.write_text("")
+        # state, unlike the cumulative result artifacts. Resume appends
+        # (with a session marker) instead of truncating history.
+        if append and self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.path.write_text("")
 
     def emit(self, event: str, **fields) -> None:
         record = {

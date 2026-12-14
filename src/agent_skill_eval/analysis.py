@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from agent_skill_eval.atomic import write_text_atomic
+
 BASELINE_SCHEMA_VERSION = 1
 
 
@@ -182,7 +184,7 @@ def _delta(current: Optional[float], baseline: Optional[float]) -> Optional[floa
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
 def read_json(path: Path) -> dict[str, Any]:

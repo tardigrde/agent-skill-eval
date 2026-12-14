@@ -19,6 +19,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 
 from agent_skill_eval import __version__
 from agent_skill_eval.analysis import _bootstrap_delta, percentile, safe_eval_dir, wilson_interval
+from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
 from agent_skill_eval.fixtures import build_fixture_file_map
 from agent_skill_eval.git_state import (
     capture_git_state,
@@ -147,6 +148,8 @@ class EvalRunner:
         allow_insecure_base_url: bool = False,
         regrade_snapshot: bool = True,
         keep_workspace: bool = False,
+        resume: bool = False,
+        force: bool = False,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -184,6 +187,11 @@ class EvalRunner:
         self.allow_insecure_base_url = allow_insecure_base_url
         self.regrade_snapshot = regrade_snapshot
         self.keep_workspace = keep_workspace
+        self.resume = resume
+        # --force is a no-op alongside --resume (resume already opts into
+        # continuing the existing iteration).
+        self.force = force and not resume
+        self._iteration_lock: Path | None = None
 
         self.run_id = uuid.uuid4().hex[:8]
         # One version probe per agent for the whole suite; recorded in every
@@ -228,13 +236,73 @@ class EvalRunner:
         self.validation_report = report
         return suite
 
+    def _acquire_resume_lock(self, iteration_dir: Path) -> None:
+        lock = iteration_dir / ".resume.lock"
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            raise RuntimeError(
+                f"Resume lock already exists at {lock}; another resume may be running. "
+                "If it is stale (no resume in progress), delete the lockfile and retry."
+            ) from None
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"pid={os.getpid()} started={datetime.now(timezone.utc).isoformat()}\n")
+        self._iteration_lock = lock
+
+    def _release_resume_lock(self) -> None:
+        if self._iteration_lock is not None:
+            try:
+                self._iteration_lock.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._iteration_lock = None
+
     def run(self, iteration: int = 1) -> Path:
         started = time.time()
         iteration_dir = self.workspace_base / f"{self.suite.skill_name}-workspace" / f"iteration-{iteration}"
         iteration_dir.mkdir(parents=True, exist_ok=True)
 
+        # Iteration safety (Phase 4 item 27): never silently overwrite a
+        # completed (or partially written) iteration; stale eval-* dirs
+        # would poison reports.
+        if not self.resume and not self.force:
+            existing = [n for n in ("summary.json", "benchmark.json") if (iteration_dir / n).exists()]
+            partial_dirs = [p.name for p in iteration_dir.glob("eval-*") if p.is_dir() and any(p.iterdir())]
+            if existing or partial_dirs:
+                found = ", ".join(existing + partial_dirs[:3]) or "partial run artifacts"
+                raise RuntimeError(
+                    f"Iteration {iteration} already has results ({found}) in {iteration_dir}. "
+                    "Use --resume to continue it, --force to overwrite, or a new --iteration."
+                )
+        if self.resume:
+            # Cross-backend resume is refused: Harbor iterations have no
+            # native completion markers and their metadata would be
+            # overwritten with backend=native.
+            recorded_meta_path = iteration_dir / "evals_meta.json"
+            if recorded_meta_path.is_file():
+                try:
+                    recorded_backend = json.loads(recorded_meta_path.read_text(encoding="utf-8")).get("backend")
+                except (OSError, json.JSONDecodeError):
+                    recorded_backend = None
+                if recorded_backend not in (None, "native"):
+                    raise RuntimeError(
+                        f"Cannot --resume iteration {iteration} in {iteration_dir}: it was produced by the "
+                        f"{recorded_backend!r} backend, not native. Use a new iteration or --force to rerun natively."
+                    )
+        # The lock is taken for every run (not just resume) so two
+        # processes cannot both pass the safety check and interleave
+        # writes into the same iteration.
+        self._acquire_resume_lock(iteration_dir)
+        try:
+            return self._run_body(iteration, started, iteration_dir)
+        finally:
+            self._release_resume_lock()
+
+    def _run_body(self, iteration: int, started: float, iteration_dir: Path) -> Path:
         self._save_eval_metadata(iteration_dir)
-        self._progress = ProgressLog(iteration_dir / "progress.jsonl")
+        self._progress = ProgressLog(iteration_dir / "progress.jsonl", append=self.resume)
+        if self.resume:
+            self._progress.emit("suite_resuming", iteration=iteration, run_id=self.run_id)
 
         if self.reasoning_effort:
             unsupported = [a.value for a in self.agents if not HARNESSES[a].supports_reasoning_effort]
@@ -255,14 +323,6 @@ class EvalRunner:
                 "Use the Harbor backend for publishable live claims.[/yellow]"
             )
 
-        hook_env = self._suite_hook_env(iteration_dir, iteration)
-        hook_records: dict[str, list[dict]] = {"pre_run": [], "post_run": []}
-        if self.pre_run_commands:
-            console.print(f"[cyan]Running {len(self.pre_run_commands)} pre-run hook(s)...[/cyan]")
-            # A failing pre-run hook raises HookError here, before any
-            # model call or workspace mutation.
-            hook_records["pre_run"] = run_suite_hooks(self.pre_run_commands, hook_env, label="pre-run", fail_fast=True)
-
         tasks = []
         for eval_case in self.suite.evals:
             for agent_type in self.agents:
@@ -270,6 +330,42 @@ class EvalRunner:
                     tasks.append((eval_case, agent_type, True, run_index))
                     if self.with_baseline:
                         tasks.append((eval_case, agent_type, False, run_index))
+
+        hook_env = self._suite_hook_env(iteration_dir, iteration)
+        hook_records: dict[str, list[dict]] = {"pre_run": [], "post_run": []}
+
+        # Resume: skip pre-run hooks only when at least one run will
+        # actually be skipped (marker present does not imply skippable —
+        # fingerprint/model checks may still refuse every skip).
+        def _config_dir_for(case, agent_type, with_skill, run_index) -> Path:
+            path = (
+                iteration_dir
+                / safe_eval_dir(case.id)
+                / agent_type.value
+                / ("with_skill" if with_skill else "without_skill")
+            )
+            return path / f"run-{run_index}" if self.runs > 1 else path
+
+        any_skippable = False
+        if self.resume:
+            for task_case, task_agent, task_with, task_run in tasks:
+                if (
+                    self._resume_completed_summary(
+                        task_case,
+                        task_agent,
+                        task_with,
+                        _config_dir_for(task_case, task_agent, task_with, task_run),
+                        task_run,
+                    )
+                    is not None
+                ):
+                    any_skippable = True
+                    break
+        if self.pre_run_commands and not any_skippable:
+            console.print(f"[cyan]Running {len(self.pre_run_commands)} pre-run hook(s)...[/cyan]")
+            # A failing pre-run hook raises HookError here, before any
+            # model call or workspace mutation.
+            hook_records["pre_run"] = run_suite_hooks(self.pre_run_commands, hook_env, label="pre-run", fail_fast=True)
 
         self._progress.emit(
             "suite_started",
@@ -284,6 +380,7 @@ class EvalRunner:
         )
 
         results: dict[str, dict] = {}
+        resumed_skips = 0
         cleanup_entries: list[CleanupManifest] = []
 
         with Progress(
@@ -317,6 +414,8 @@ class EvalRunner:
                     key = f"{eval_case.id}-{agent_type.value}-{'with' if with_skill else 'without'}-r{run_index}"
                     try:
                         result = future.result()
+                        if result["summary"].pop("_resumed", False):
+                            resumed_skips += 1
                         results[key] = result["summary"]
                         if result.get("cleanup_entry"):
                             cleanup_entries.append(result["cleanup_entry"])
@@ -353,12 +452,10 @@ class EvalRunner:
                         f"all of its runs in one config errored[/yellow]"
                     )
 
-        with open(iteration_dir / "benchmark.json", "w", encoding="utf-8") as f:
-            json.dump(benchmark.model_dump(), f, indent=2)
+        write_json_atomic(iteration_dir / "benchmark.json", benchmark.model_dump())
 
         manifest = self._build_cleanup_manifest(cleanup_entries, iteration_dir)
-        with open(iteration_dir / "cleanup.json", "w", encoding="utf-8") as f:
-            json.dump(manifest.model_dump(exclude_none=True), f, indent=2)
+        write_json_atomic(iteration_dir / "cleanup.json", manifest.model_dump(exclude_none=True))
 
         # Per-iteration regrade manifest (item 19): indexes every run's
         # snapshot with its fingerprint, skip reasons, and redaction
@@ -394,20 +491,20 @@ class EvalRunner:
                     "redactions": int(snap.get("redactions") or 0) + artifact_redactions,
                 }
             )
-        with open(iteration_dir / "regrade_manifest.json", "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "schema_version": 1,
-                    "iteration": iteration,
-                    "skill_name": self.suite.skill_name,
-                    "skill_hash": self.skill_hash,
-                    "runs": regrade_runs,
-                },
-                f,
-                indent=2,
-            )
+        write_json_atomic(
+            iteration_dir / "regrade_manifest.json",
+            {
+                "schema_version": 1,
+                "iteration": iteration,
+                "skill_name": self.suite.skill_name,
+                "skill_hash": self.skill_hash,
+                "runs": regrade_runs,
+            },
+        )
 
-        if self.post_run_commands:
+        # Post-run hooks are teardown for work this invocation did; on a
+        # pure-skip resume nothing executed, so they do not re-run.
+        if self.post_run_commands and resumed_skips < len(tasks):
             console.print(f"[cyan]Running {len(self.post_run_commands)} post-run hook(s)...[/cyan]")
             hook_records["post_run"] = run_suite_hooks(
                 self.post_run_commands, hook_env, label="post-run", fail_fast=False
@@ -451,6 +548,7 @@ class EvalRunner:
             console.print(f"[yellow]Suite stopped early by budget: {self._stop_reason}[/yellow]")
 
         console.print(f"\n[green]Results saved to {iteration_dir}[/green]")
+        self._release_resume_lock()
         return iteration_dir
 
     def _save_eval_metadata(self, iteration_dir: Path) -> None:
@@ -476,8 +574,7 @@ class EvalRunner:
                 "allowed_models": list(self.grader_allowed_models) if self.grader_allowed_models else None,
             },
         }
-        with open(iteration_dir / "evals_meta.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+        write_json_atomic(iteration_dir / "evals_meta.json", meta)
 
     def _suite_hook_env(self, iteration_dir: Path, iteration: int) -> dict[str, str]:
         return {
@@ -509,6 +606,11 @@ class EvalRunner:
                     all_review_requests.append(mr)
 
         provider = repo_provider(self.source_repo)
+        workspaces = [str(p) for p in self.workspace_mgr.workspaces]
+        for entry in entries:
+            for ws in entry.workspaces or []:
+                if str(ws) not in workspaces:
+                    workspaces.append(str(ws))
 
         return CleanupManifest(
             source_repo=self.source_repo,
@@ -518,12 +620,145 @@ class EvalRunner:
             remote_branches=all_branches,
             pr_numbers=[] if provider == "gitlab" else all_review_requests,
             merge_request_numbers=all_review_requests if provider == "gitlab" else [],
-            workspaces=[str(p) for p in self.workspace_mgr.workspaces],
+            workspaces=workspaces,
         )
 
     def _emit(self, event: str, **fields) -> None:
         if self._progress is not None:
             self._progress.emit(event, **fields)
+
+    def _resume_completed_summary(
+        self, eval_case: EvalCase, agent_type: AgentType, with_skill: bool, config_dir: Path, run_index: int
+    ) -> tuple[dict, CleanupManifest | None] | None:
+        """Completed-run summary for --resume skipping, or None to (re)run.
+
+        Skipping requires a completion marker whose fingerprint fully
+        matches this run — including the agent model. Unknown fields
+        (model=None on either side) refuse skipping: an interrupted run
+        whose effective model is unknown must re-execute, never be
+        assumed complete. Live-level cases never skip (their side
+        effects may have partially happened; re-running is the safe
+        unknown-marking path handled by the caller).
+        """
+        if eval_case.side_effect_level not in ("static", "local-only"):
+            return None
+        marker_path = config_dir / ".complete.json"
+        if not marker_path.is_file():
+            return None
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        current_model = self.agent_models.get(agent_type)
+        if not marker.get("model") or not current_model or marker["model"] != current_model:
+            return None
+        if (
+            str(marker.get("eval_id")) != str(eval_case.id)
+            or marker.get("agent") != agent_type.value
+            or bool(marker.get("with_skill")) != with_skill
+            or int(marker.get("run_index") or 0) != run_index
+        ):
+            return None
+        # Full fingerprint (B1): fixture contents (not just paths), grader
+        # identity, source repo, effort/sandbox, pricing, and hook commands
+        # must all match. Legacy markers missing fields mismatch -> rerun.
+        combined_fixtures = build_fixture_file_map(self.evals_path.parent, list(eval_case.files))
+        combined_fixtures.update(build_fixture_file_map(self.evals_path.parent, list(eval_case.uncommitted_files)))
+        expected_fingerprint = {
+            "skill_hash": self.skill_hash,
+            "eval_case_hash": eval_case_hash(eval_case),
+            "fixture_hashes": fixture_hashes(combined_fixtures),
+            "grader_model": self.grader_model or None,
+            "grader_base_url": self.grader_base_url,
+            "grader_api": self.grader_api,
+            "source_repo": self.source_repo,
+            "reasoning_effort": (self.reasoning_effort if HARNESSES[agent_type].supports_reasoning_effort else None),
+            "codex_sandbox": ((self.codex_sandbox or "workspace-write") if agent_type == AgentType.CODEX else None),
+            "pricing_config_hash": self.pricing_config_hash,
+            "hooks": {
+                "pre_run": list(self.pre_run_commands),
+                "post_grade": list(self.post_grade_commands),
+                "post_run": list(self.post_run_commands),
+            },
+        }
+        if any(marker.get(field) != value for field, value in expected_fingerprint.items()):
+            return None
+        grading_path = config_dir / "grading.json"
+        timing_path = config_dir / "timing.json"
+        if not grading_path.is_file() or not timing_path.is_file():
+            return None
+        try:
+            grading_data = json.loads(grading_path.read_text(encoding="utf-8"))
+            timing_data = json.loads(timing_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        run_meta_data: dict = {}
+        meta_path = config_dir / "run_meta.json"
+        if meta_path.is_file():
+            try:
+                run_meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                run_meta_data = {}
+        output_txt = config_dir / "outputs" / "output.txt"
+        agent_output = ""
+        if output_txt.is_file():
+            try:
+                agent_output = output_txt.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                agent_output = ""
+        # timing.json was written before the budget verdict mutated the
+        # in-memory TimingData; recompute so resumed summaries do not
+        # under-report budget violations.
+        if self.budget is not None:
+            try:
+                timing_obj = TimingData(**timing_data)
+                violations = self.budget.violations(timing_obj)
+                timing_data["budget_exceeded"] = bool(violations)
+                timing_data["budget_reason"] = "; ".join(violations) if violations else None
+            except (TypeError, ValueError):
+                pass
+        summary = {
+            "eval_id": eval_case.id,
+            "agent": agent_type.value,
+            "with_skill": with_skill,
+            "run_index": run_index,
+            "side_effect_level": eval_case.side_effect_level,
+            "timing": timing_data,
+            "grading": grading_data,
+            "agent_output": agent_output[:2000],
+            "skill_invoked": run_meta_data.get("skill_invoked"),
+            "skill_invocation_evidence": run_meta_data.get("skill_invocation_evidence"),
+            "should_trigger": eval_case.should_trigger,
+            "force_skill_invocation": eval_case.force_skill_invocation,
+            "tags": list(eval_case.tags),
+            "_resumed": True,
+        }
+        cleanup_entry = None
+        pre_path = config_dir / "outputs" / "pre_state.json"
+        post_path = config_dir / "outputs" / "post_state.json"
+        if pre_path.is_file() and post_path.is_file():
+            try:
+                from agent_skill_eval.models import GitStateSnapshot
+
+                cleanup_entry = self._build_cleanup_entry(
+                    GitStateSnapshot(**json.loads(pre_path.read_text(encoding="utf-8"))),
+                    GitStateSnapshot(**json.loads(post_path.read_text(encoding="utf-8"))),
+                )
+            except (OSError, json.JSONDecodeError, ValueError):
+                cleanup_entry = None
+        if cleanup_entry is not None:
+            # Rebuild the workspace path from the recorded trajectory so
+            # cleanup.json keeps listing kept workspaces (S6).
+            trajectory_path = config_dir / "trajectory.json"
+            if trajectory_path.is_file():
+                try:
+                    for event in json.loads(trajectory_path.read_text(encoding="utf-8")):
+                        if event.get("event") == "workspace_created" and event.get("path"):
+                            cleanup_entry.workspaces = [str(event["path"])]
+                            break
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+        return summary, cleanup_entry
 
     def _run_single(
         self,
@@ -577,12 +812,26 @@ class EvalRunner:
         output_dir = config_dir / "outputs"
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        if self.resume:
+            resumed = self._resume_completed_summary(eval_case, agent_type, with_skill, config_dir, run_index)
+            if resumed is not None:
+                resumed_summary, resumed_cleanup = resumed
+                console.print(f"  [dim]{escape(f'[{label}]')} resumed: completed run kept[/dim]")
+                self._emit("run_skipped_resume", **identity)
+                return {"summary": resumed_summary, "cleanup_entry": resumed_cleanup}
+
         fixture_files = build_fixture_file_map(self.evals_path.parent, eval_case.files)
 
         workspace_name = f"{self.suite.skill_name}-{eval_case.id}-{agent_type.value}-{'ws' if with_skill else 'bs'}"
         if self.runs > 1:
             workspace_name += f"-r{run_index}"
-        workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+        try:
+            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+        except Exception as e:
+            # One retry on infra failure (e.g. transient clone/git error);
+            # a second failure propagates as a run error.
+            record("workspace_create_retry", error=str(e)[:200])
+            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
         snapshot_fixture_files = dict(fixture_files)
@@ -652,8 +901,7 @@ class EvalRunner:
         self._emit("snapshot_started", **identity, phase="pre")
         pre_state = capture_git_state(workspace, source_repo=self.source_repo)
         record("git_state_captured", phase="pre", current_branch=pre_state.current_branch, head_sha=pre_state.head_sha)
-        with open(output_dir / "pre_state.json", "w", encoding="utf-8") as f:
-            json.dump(pre_state.model_dump(), f, indent=2)
+        write_json_atomic(output_dir / "pre_state.json", pre_state.model_dump())
 
         self._emit("agent_started", **identity)
         record("agent_started", model=model)
@@ -702,15 +950,12 @@ class EvalRunner:
             current_branch=post_state.current_branch,
             head_sha=post_state.head_sha,
         )
-        with open(output_dir / "post_state.json", "w", encoding="utf-8") as f:
-            json.dump(post_state.model_dump(), f, indent=2)
+        write_json_atomic(output_dir / "post_state.json", post_state.model_dump())
 
-        with open(output_dir / "output.txt", "w", encoding="utf-8") as f:
-            f.write(agent_output)
+        write_text_atomic(output_dir / "output.txt", agent_output)
 
         timing_path = output_dir.parent / "timing.json"
-        with open(timing_path, "w", encoding="utf-8") as f:
-            json.dump(timing.model_dump(), f, indent=2)
+        write_json_atomic(timing_path, timing.model_dump())
 
         run_meta = RunMeta(
             eval_id=eval_case.id,
@@ -740,8 +985,7 @@ class EvalRunner:
             pricing_config_hash=self.pricing_config_hash,
         )
         meta_path = output_dir.parent / "run_meta.json"
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(run_meta.model_dump(), f, indent=2)
+        write_json_atomic(meta_path, run_meta.model_dump())
 
         grading = grade_assertions(
             eval_case.assertions,
@@ -765,8 +1009,7 @@ class EvalRunner:
         )
 
         grading_path = output_dir.parent / "grading.json"
-        with open(grading_path, "w", encoding="utf-8") as f:
-            json.dump(grading.model_dump(), f, indent=2)
+        write_json_atomic(grading_path, grading.model_dump())
 
         if self.post_grade_commands:
             hook_env = self._suite_hook_env(iteration_dir, iteration)
@@ -786,8 +1029,7 @@ class EvalRunner:
                 }
             )
             grading, hook_records = apply_post_grade_hooks(self.post_grade_commands, hook_env, grading)
-            with open(output_dir / "post_grade_hooks.json", "w", encoding="utf-8") as f:
-                json.dump(hook_records, f, indent=2)
+            write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
             record("post_grade_hooks_finished", count=len(hook_records))
 
         grading = self._apply_budget_verdict(grading, budget_violations)
@@ -795,8 +1037,7 @@ class EvalRunner:
             record("budget_verdict_applied", action=self.budget.action)
 
         # Rewritten when hooks or budget added results above; cheap either way.
-        with open(grading_path, "w", encoding="utf-8") as f:
-            json.dump(grading.model_dump(), f, indent=2)
+        write_json_atomic(grading_path, grading.model_dump())
 
         cleanup_entry = self._build_cleanup_entry(pre_state, post_state)
         record(
@@ -881,9 +1122,43 @@ class EvalRunner:
             self.workspace_mgr.cleanup(workspace)
             record("workspace_cleaned", path=str(workspace))
 
-        with open(output_dir.parent / "trajectory.json", "w", encoding="utf-8") as f:
-            json.dump(trajectory, f, indent=2)
+        write_json_atomic(output_dir.parent / "trajectory.json", trajectory)
         redact_file(output_dir.parent / "trajectory.json", secret_values)
+
+        # Completion marker, written last (Phase 4 item 25): existence of
+        # grading.json alone never counts as done. Resume skipping
+        # fingerprints against this marker.
+        write_json_atomic(
+            output_dir.parent / ".complete.json",
+            {
+                "eval_id": str(eval_case.id),
+                "agent": agent_type.value,
+                "with_skill": with_skill,
+                "run_index": run_index,
+                "skill_hash": self.skill_hash,
+                "eval_case_hash": eval_case_hash(eval_case),
+                "fixture_hashes": fixture_hashes(snapshot_fixture_files),
+                "model": model,
+                "grader_model": self.grader_model or None,
+                "grader_base_url": self.grader_base_url,
+                "grader_api": self.grader_api,
+                "source_repo": self.source_repo,
+                "reasoning_effort": (
+                    self.reasoning_effort if HARNESSES[agent_type].supports_reasoning_effort else None
+                ),
+                "codex_sandbox": ((self.codex_sandbox or "workspace-write") if agent_type == AgentType.CODEX else None),
+                "pricing_config_hash": self.pricing_config_hash,
+                "hooks": {
+                    "pre_run": list(self.pre_run_commands),
+                    "post_grade": list(self.post_grade_commands),
+                    "post_run": list(self.post_run_commands),
+                },
+                "side_effect_level": eval_case.side_effect_level,
+                "total_tokens": timing.total_tokens,
+                "cost_usd": timing.cost_usd,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
         cost_str = f"{timing.cost_usd:.4f} USD" if timing.cost_usd is not None else "n/a"
         reasoning_str = (

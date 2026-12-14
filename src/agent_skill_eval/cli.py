@@ -24,6 +24,7 @@ from rich.table import Table
 load_dotenv()
 
 from agent_skill_eval import __version__  # noqa: E402
+from agent_skill_eval.atomic import write_json_atomic  # noqa: E402
 from agent_skill_eval.git_state import repo_provider, safe_git_env  # noqa: E402
 from agent_skill_eval.graders import (  # noqa: E402
     DEFAULT_GRADER_MODEL,
@@ -480,6 +481,17 @@ def run(
         "--keep-workspace",
         help="Keep agent workspaces after the run (same as ASE_KEEP_WORKSPACE=1)",
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Resume this iteration: skip runs with a matching completion marker "
+        "(static/local-only only; needs explicit --agent-model)",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite an existing completed iteration instead of refusing",
+    ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace (instead of fresh git init)"
     ),
@@ -660,10 +672,10 @@ def run(
                 f"(got {codex_sandbox!r}); omit it or use workspace-write.[/red]"
             )
             raise typer.Exit(1)
-        if no_regrade_snapshot or keep_workspace:
+        if no_regrade_snapshot or keep_workspace or resume or force:
             console.print(
-                "[yellow]Warning: --no-regrade-snapshot/--keep-workspace are native-backend options "
-                "and are ignored on Harbor.[/yellow]"
+                "[yellow]Warning: --no-regrade-snapshot/--keep-workspace/--resume/--force are "
+                "native-backend options and are ignored on Harbor.[/yellow]"
             )
 
         if AgentType.FAKE in agent_types:
@@ -706,6 +718,7 @@ def run(
                     source_repo=source_repo,
                     allow_external_skill_links=allow_external_skill_links,
                     allow_insecure_base_url=allow_insecure_base_url,
+                    force=force,
                 )
             )
         except HookError as e:
@@ -757,6 +770,8 @@ def run(
             allow_insecure_base_url=allow_insecure_base_url,
             regrade_snapshot=not no_regrade_snapshot,
             keep_workspace=keep_workspace,
+            resume=resume,
+            force=force,
         )
     except (ValueError, EvalSuiteValidationError) as e:
         # Unknown --eval-id, invalid evals.json, etc.: fail before any model call.
@@ -770,6 +785,9 @@ def run(
     except HookError as e:
         console.print(f"[red]{e}[/red]")
         console.print("[red]Suite aborted by pre-run hook; no agent was run.[/red]")
+        raise typer.Exit(1)
+    except RuntimeError as e:
+        console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
     console.print(f"\n[bold green]Done! Results in: {result_dir}[/bold green]")
     _apply_analysis_options(result_dir, write_baseline, compare_baseline)
@@ -940,6 +958,17 @@ def run_all(
         False,
         "--keep-workspace",
         help="Keep agent workspaces after runs (same as ASE_KEEP_WORKSPACE=1)",
+    ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Resume each suite iteration: skip marker-complete runs "
+        "(static/local-only only; needs explicit --agent-model)",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite existing completed iterations instead of failing those suites",
     ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace for each suite"
@@ -1145,7 +1174,7 @@ def run_all(
                 "clean": True,
             }
             manifest_path = workspace / f"run-all-iteration-{iteration}.json"
-            manifest_path.write_text(json.dumps(aggregate, indent=2), encoding="utf-8")
+            write_json_atomic(manifest_path, aggregate)
             console.print(f"[yellow]No paired skill/eval suites changed since {base_ref}[/yellow]")
             console.print(f"[green]Wrote aggregate manifest: {manifest_path}[/green]")
             if junit_xml:
@@ -1243,7 +1272,7 @@ def run_all(
         aggregate["duration_seconds"] = round(time.time() - started, 1)
         aggregate["clean"] = aggregate["failures"] == 0
         manifest_path = workspace / f"run-all-iteration-{iteration}.json"
-        manifest_path.write_text(json.dumps(aggregate, indent=2), encoding="utf-8")
+        write_json_atomic(manifest_path, aggregate)
         console.print(f"[green]Wrote run-all plan manifest: {manifest_path}[/green]")
         if junit_xml:
             junit_path = _write_run_all_junit(aggregate, junit_xml)
@@ -1320,6 +1349,8 @@ def run_all(
                 allow_insecure_base_url=allow_insecure_base_url,
                 regrade_snapshot=not no_regrade_snapshot,
                 keep_workspace=keep_workspace,
+                resume=resume,
+                force=force,
             )
             result_dir = runner.run(iteration)
         except Exception as e:
@@ -1426,7 +1457,7 @@ def run_all(
         and aggregate["suites_failed_grading"] == 0
         and aggregate["suites_below_min_pass_rate"] == 0
     )
-    manifest_path.write_text(json.dumps(aggregate, indent=2), encoding="utf-8")
+    write_json_atomic(manifest_path, aggregate)
     console.print(f"[green]Wrote aggregate manifest: {manifest_path}[/green]")
     if junit_xml:
         junit_path = _write_run_all_junit(aggregate, junit_xml)
@@ -2372,8 +2403,7 @@ def grade(
                                 f"({result.evidence_source})[/yellow]"
                             )
 
-                with open(grading_path, "w", encoding="utf-8") as f:
-                    json.dump(grading.model_dump(), f, indent=2)
+                write_json_atomic(grading_path, grading.model_dump())
 
                 console.print(
                     f"  {eval_dir.name}/{agent_dir.name}/{config_dir.relative_to(agent_dir)}: "
@@ -2398,8 +2428,7 @@ def grade(
             backend=(suite_meta.get("backend") if isinstance(suite_meta.get("backend"), str) else last_run_backend),
             agent_models=recorded_models or None,
         )
-        with open(workspace / "benchmark.json", "w", encoding="utf-8") as f:
-            json.dump(benchmark.model_dump(), f, indent=2)
+        write_json_atomic(workspace / "benchmark.json", benchmark.model_dump())
         console.print("[green]benchmark.json recomputed[/green]")
     else:
         console.print("[yellow]benchmark.json NOT recomputed. Re-run 'ase run' or pass --recompute-benchmark.[/yellow]")

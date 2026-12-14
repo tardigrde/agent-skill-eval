@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 import subprocess
@@ -14,6 +13,7 @@ from typing import Optional
 
 import yaml
 
+from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
 from agent_skill_eval.graders import resolve_grader_api, validate_base_url
 from agent_skill_eval.harbor import require_harbor
@@ -81,6 +81,7 @@ class HarborRunOptions:
     grader_api: Optional[str] = None
     allow_external_skill_links: bool = False
     allow_insecure_base_url: bool = False
+    force: bool = False
 
     def __post_init__(self) -> None:
         # Resolve once so recorded metadata, the credential gate, and the
@@ -175,7 +176,7 @@ def _job_config(
 
 def _write_job_config(path: Path, config: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    write_text_atomic(path, yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
 
 
 def run_harbor(options: HarborRunOptions) -> Path:
@@ -194,6 +195,13 @@ def run_harbor(options: HarborRunOptions) -> Path:
     skill_size = installer.size_metrics()
     skill_name = installer.skill_name
     iteration_dir = options.workspace / f"{skill_name}-workspace" / f"iteration-{options.iteration}"
+    # Iteration safety on Harbor too: refuse to overwrite a completed
+    # iteration unless forced (export below rmtrees its output dir).
+    if not options.force and ((iteration_dir / "summary.json").exists() or (iteration_dir / "benchmark.json").exists()):
+        raise ValueError(
+            f"Iteration {options.iteration} already has results in {iteration_dir}. "
+            "Use --force to overwrite or a new --iteration."
+        )
     harbor_dir = iteration_dir / "harbor"
     run_id = uuid.uuid4().hex[:8]
     # Harbor resumes a job directory whose config matches. A repeat run after
@@ -241,7 +249,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
             "allowed_models": list(options.grader_allowed_models) if options.grader_allowed_models else None,
         },
     }
-    (iteration_dir / "evals_meta.json").write_text(json.dumps(evals_meta, indent=2), encoding="utf-8")
+    write_json_atomic(iteration_dir / "evals_meta.json", evals_meta)
 
     # Build the grader before any Harbor job runs: an invalid grader config
     # must fail fast here, not after every job has finished.
@@ -364,8 +372,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         backend="harbor",
         agent_models=options.agent_models or None,
     )
-    with open(iteration_dir / "benchmark.json", "w", encoding="utf-8") as handle:
-        json.dump(benchmark.model_dump(), handle, indent=2)
+    write_json_atomic(iteration_dir / "benchmark.json", benchmark.model_dump())
 
     provider = repo_provider(options.source_repo) if options.source_repo else None
     cleanup_branches = sorted(
@@ -393,8 +400,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         "merge_request_numbers": cleanup_prs if provider == "gitlab" else [],
         "workspaces": [],
     }
-    with open(iteration_dir / "cleanup.json", "w", encoding="utf-8") as handle:
-        json.dump(cleanup, handle, indent=2)
+    write_json_atomic(iteration_dir / "cleanup.json", cleanup)
 
     summary = build_run_summary(
         skill_name=skill_name,

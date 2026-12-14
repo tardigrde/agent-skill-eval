@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
+from agent_skill_eval.atomic import write_text_atomic
 from agent_skill_eval.git_state import safe_git_env
 from agent_skill_eval.models import AgentType, TimingData
 
@@ -399,10 +400,8 @@ class AgentHarness(ABC):
         # control sequences when later printed). Structured-event parsing
         # above already used the raw text, and the returned stdout/stderr
         # stay raw for in-memory consumers.
-        with open(output_dir / "stdout.log", "w", encoding="utf-8") as f:
-            f.write(strip_terminal_escapes(stdout))
-        with open(output_dir / "stderr.log", "w", encoding="utf-8") as f:
-            f.write(strip_terminal_escapes(stderr))
+        write_text_atomic(output_dir / "stdout.log", strip_terminal_escapes(stdout))
+        write_text_atomic(output_dir / "stderr.log", strip_terminal_escapes(stderr))
 
         return final_output, timing, stdout, stderr
 
@@ -667,10 +666,8 @@ class FakeHarness(AgentHarness):
         )
         timing.non_cached_input_tokens = self.non_cached_input_tokens(timing)
 
-        with open(output_dir / "stdout.log", "w", encoding="utf-8") as f:
-            f.write(strip_terminal_escapes(stdout))
-        with open(output_dir / "stderr.log", "w", encoding="utf-8") as f:
-            f.write(strip_terminal_escapes(stderr))
+        write_text_atomic(output_dir / "stdout.log", strip_terminal_escapes(stdout))
+        write_text_atomic(output_dir / "stderr.log", strip_terminal_escapes(stderr))
 
         return final_output, timing, stdout, stderr
 

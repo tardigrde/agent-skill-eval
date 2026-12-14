@@ -269,6 +269,7 @@ def test_run_harbor_exports_runs_and_imports(tmp_path: Path, monkeypatch):
             runs=1,
             concurrency=1,
             harbor_bin=str(fake),
+            force=True,
         )
     )
     second = json.loads((iteration_dir / "summary.json").read_text())
