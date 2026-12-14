@@ -24,6 +24,7 @@ import stat
 from pathlib import Path
 from typing import Optional
 
+from agent_skill_eval.atomic import write_bytes_atomic, write_text_atomic
 from agent_skill_eval.redaction import credential_values, redact_text
 
 SNAPSHOT_PER_FILE_MAX_BYTES = 256 * 1024
@@ -221,7 +222,8 @@ def capture_snapshot(
     files_dir.mkdir(parents=True, exist_ok=True)
 
     post_listing, post_truncated = list_workspace(workspace)
-    (snapshot_dir / LISTING_FILENAME).write_text(
+    write_text_atomic(
+        snapshot_dir / LISTING_FILENAME,
         json.dumps(
             {
                 "pre": pre_listing,
@@ -231,7 +233,6 @@ def capture_snapshot(
             },
             indent=2,
         ),
-        encoding="utf-8",
     )
 
     # Priority order under the per-run cap: structured-assertion paths
@@ -314,7 +315,7 @@ def capture_snapshot(
         redactions += count
         target = files_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(stored)
+        write_bytes_atomic(target, stored)
         stored_bytes += len(stored)
         captured.append(
             {
@@ -348,7 +349,7 @@ def capture_snapshot(
             "post_truncated": post_truncated,
         },
     }
-    (snapshot_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    write_text_atomic(snapshot_dir / MANIFEST_FILENAME, json.dumps(manifest, indent=2))
     return manifest
 
 

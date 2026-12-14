@@ -344,9 +344,10 @@ def build_run_summary(
 
 
 def write_run_summary(iteration_dir: Path, summary: dict) -> Path:
+    from agent_skill_eval.atomic import write_json_atomic
+
     path = iteration_dir / SUMMARY_FILENAME
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    write_json_atomic(path, summary)
     return path
 
 
