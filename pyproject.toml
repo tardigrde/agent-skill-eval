@@ -33,8 +33,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/tardigrde/agent-skill-eval"
+Homepage = "https://tardigrde.github.io/agent-skill-eval/"
 Repository = "https://github.com/tardigrde/agent-skill-eval"
+Documentation = "https://tardigrde.github.io/agent-skill-eval/"
 
 [project.optional-dependencies]
 dev = [

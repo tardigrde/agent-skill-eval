@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from enum import Enum
-from pathlib import Path
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -354,17 +353,6 @@ class GradingSummary(BaseModel):
 
 
 GradingResult.model_rebuild()
-
-
-class RunConfig(BaseModel):
-    skill_path: Path
-    evals_path: Path
-    workspace_path: Path
-    agents: list[AgentType]
-    concurrency: int = 1
-    with_baseline: bool = True
-    grader_model: str = "deepseek/deepseek-v4-flash"
-    grader_base_url: Optional[str] = None
 
 
 class BenchmarkStats(BaseModel):

@@ -1,0 +1,8 @@
+- id: agent-skill-eval-validate
+  name: Validate eval suites
+  description: Validate every discovered eval suite (no model calls, no API keys)
+  entry: agent-skill-eval validate-all --root .
+  language: system
+  pass_filenames: false
+  require_serial: true
+  files: '(^|/)evals\.json$|(^|/)SKILL\.md$'
