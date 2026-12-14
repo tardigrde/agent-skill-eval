@@ -90,7 +90,9 @@ Start here, in this order:
 - [Live side effects](docs/live-effects.md) — hooks and the cookbook for skills that touch live systems
 - [CLI reference](docs/cli-reference.md) — every command on one page
 
-Design record: [ADR 0001 — Harbor backend](docs/adr/0001-harbor-backend.md).
+Design records: [ADR 0001 — Harbor backend](docs/adr/0001-harbor-backend.md), [ADR 0002 — Config precedence](docs/adr/0002-config-precedence.md).
+
+Roadmap and measurement rationale: [plan.md](plan.md).
 
 ## Development
 
