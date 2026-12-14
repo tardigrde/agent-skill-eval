@@ -6,6 +6,59 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.19.0 (2026-12-14)
+
+### Bug Fixes
+
+- **reporting**: Address Phase 1 review findings B1, S1-S8
+  ([`6092638`](https://github.com/tardigrde/agent-skill-eval/commit/60926383e7904ef2e34381a5379b9c75efd9fe39))
+
+B1: false-trigger lower bound is invoked/total (unknowns in the denominator), per plan §1. S1:
+  headline paired means and win/loss/tie counts are positive-case only; negative controls stay in
+  by_trigger_class. Method strata are positive-only too, and errors-as-fail now uses the primary
+  case set. S2: Harbor importer takes should_trigger from the export manifest for early errors;
+  paired bucket lets False win. S3: plan-only run-all rows report Incomplete 0 (nothing attempted);
+  legacy planned falls back to completed. S4: inferential method honestly labelled case_bootstrap
+  (documented
+
+deviation: CI targets the assertion-mean delta, not binary full-pass).
+
+S5: compare reads per-agent models from run_meta and warns on model changes across a trend; models
+  recorded in the JSON payload. S6: Harbor RunMeta gains started_at; grade recompute preserves
+  judge_overlap via recorded candidate models; summary rebuild reads should_trigger from
+  evals_meta.json. S7: duplicated-set signature includes prompt/trigger mode, so trigger-variation
+  suites (all shipped examples) no longer false-fire. S8: rule-gap matching is whole-token
+  singularized (no substring accidents), joins wrapped rules, skips frontmatter and code fences.
+  Nits: unknown method bucket, validate --skill threading, numeric cleanup sort, cli-default
+  documented as reserved/unused.validate --strict on examples is now clean.
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`fa7718a`](https://github.com/tardigrde/agent-skill-eval/commit/fa7718a303c700a6e77f49a9d83add2e58af214e))
+
+### Features
+
+- **reporting**: Phase 1 paired stats, provenance, delta-first reports
+  ([`2f79c75`](https://github.com/tardigrde/agent-skill-eval/commit/2f79c75b246e4ad1ab5da05c1abc87fda3e35d0f))
+
+Item 10/11: benchmark.json gains per-agent paired per-case stats (equal-case-weight means of case
+  deltas for assertion pass rate and full-pass, wins/losses/ties, errors-as-fail sensitivity, strata
+  by trigger class and grading method, false-trigger lower bound). No inferential interval below 20
+  paired cases; case-cluster bootstrap at 20+. Errored runs now carry identity fields so they are
+  counted, not dropped. Item 12: delta block first in table/markdown/HTML/archive reports (with
+  paired suffix); run-all rows use explicit Planned/Completed/ Errors/Incomplete/Skipped units;
+  numeric iteration sort; compare warns when agent configurations differ across a trend. Item 13:
+  validate --strict gains skill_effect-tag, duplicated assertion-set, high-LLM-share, and SKILL.md
+  rule-gap (heuristic) warnings; shipped examples and init templates tag positive cases
+  skill_effect. Item 14: backend/grader_model/judge_overlap in benchmark.json;
+  backend/model_source/started_at/pricing hash in run_meta.json; backend in summary.json (native +
+  Harbor paths, legacy = defaults).
+
+Verified: 581 tests pass; live Meta run (validate-config/ reference-knowledge, both arms) shows
+  paired delta +100% W1/L0/T0 with judge_overlap=true recorded.
+
+
 ## v0.18.0 (2026-12-14)
 
 ### Bug Fixes
