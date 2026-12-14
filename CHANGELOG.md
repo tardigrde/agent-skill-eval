@@ -6,6 +6,32 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.20.0 (2026-12-14)
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`e6e119a`](https://github.com/tardigrde/agent-skill-eval/commit/e6e119ae969fd19da5cbe433e9985e92407ef41b))
+
+### Features
+
+- **snapshot**: Phase 2 regrade capture (listing + targeted contents)
+  ([`fb70e3a`](https://github.com/tardigrde/agent-skill-eval/commit/fb70e3a13e02a31e5f071f581e476da9ba60a42d))
+
+New snapshot.py: pre/post workspace hash listings (.git excluded, symlinks recorded not followed,
+  bounded hashing) and targeted content capture at the post-grade/pre-cleanup point —
+  structured-assertion paths, changed files, judge-visible files — under 256KiB/file and 2MiB/run
+  caps with per-file skip reasons. Manifest (schema_version 1) carries skill_hash, canonical
+  eval-case hash, and fixture hashes for later fingerprint checks. New redaction.py: post-grade
+  exact-value scrubbing of snapshot contents and persisted logs/output/trajectory (grading itself
+  used real values in memory). AssertionResult gains evidence_source (default live). Runner gains
+  --no-regrade-snapshot opt-out and --keep-workspace (promoting ASE_KEEP_WORKSPACE) via run/run-all.
+
+Verified: 587 tests pass, incl. capture reasons (secret_excluded, too_large, binary, symlink,
+  missing) and redaction of a planted secret value; fake end-to-end run writes
+  snapshot/manifest.json.
+
+
 ## v0.19.0 (2026-12-14)
 
 ### Bug Fixes
