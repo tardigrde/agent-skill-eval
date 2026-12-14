@@ -80,6 +80,17 @@ Supported `type` values are `file_exists`, `file_not_exists`, `file_contains`, `
 agent-skill-eval grade --workspace <iteration-dir> [--recompute-benchmark]
 ```
 
-Re-grades existing outputs using saved `evals_meta.json` and state snapshots. Two caveats: LLM-graded assertions are re-evaluated from scratch and may flip verdicts, and because the original agent workspace is deleted after the run, the judge re-grades from the saved artifacts (agent output, logs) rather than the live workspace files.
+Re-grades existing outputs using saved `evals_meta.json` and state snapshots. When the run captured a regrade snapshot (the native default), deterministic checks read the captured files/listings and the judge sees the same listing, file contents, and a recorded git state-diff summary — no live workspace, git, or `gh` calls are needed, and missing evidence is skipped rather than failed. Each result records `evidence_source` (`snapshot`, `git-state`, `log`, `carried`, or `live`). The first regrade preserves the original verdicts as `grading.original.json` and prints any assertion whose verdict changed. Without grader flags, the effective grader recorded at run time is reused.
 
-With the Harbor backend, the importer writes `evals_meta.json`, `outputs/output.txt`, and the artifact workspace path, so `grade` can re-judge without rerunning agents. It re-runs deterministic assertions too; compare the original `grading.json` if you only want judge changes.
+With the Harbor backend, `grade` preserves recorded verifier verdicts for deterministic assertions and re-judges only LLM-routed assertions.
+
+### Second-judge audit
+
+To check whether a headline delta is judge-dependent, re-grade the same iteration with a different judge and compare:
+
+```bash
+agent-skill-eval grade --workspace <iteration-dir> \
+  --grader-model <other-model> --recompute-benchmark
+```
+
+Compare `grading.original.json` (first judge) against the new `grading.json`, and check whether the per-agent paired delta in `benchmark.json` changes sign or materially moves. Report both judges' numbers; do not average them into an ensemble verdict. Deterministic assertions should not move — if they do, that indicates snapshot/evidence damage, not judge variance.
