@@ -224,6 +224,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         options.side_effect_levels,
     )
     evals_meta = {
+        "backend": "harbor",
         "skill_name": skill_name,
         "skill_hash": skill_hash,
         "skill_size": skill_size,
@@ -267,6 +268,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
     started = time.time()
     job_dirs: list[Path] = []
     expected_keys: list[str] = []
+    expected_identity: dict[str, dict] = {}
     failed_jobs: list[str] = []
 
     for agent in options.agents:
@@ -298,6 +300,19 @@ def run_harbor(options: HarborRunOptions) -> Path:
             config_path = configs_dir / f"{job_name}.yaml"
             _write_job_config(config_path, config)
             expected_keys.extend(_expected_run_keys(manifest, agent, with_skill, options.runs))
+            cases_by_id = {case.case_id: case for case in manifest.cases}
+            for task in task_names:
+                case_id = manifest.tasks[task]
+                case = cases_by_id.get(case_id)
+                for index in range(1, max(options.runs, 1) + 1):
+                    key = f"{case_id}-{agent.value}-{'with' if with_skill else 'without'}-r{index}"
+                    expected_identity[key] = {
+                        "eval_id": case_id,
+                        "agent": agent.value,
+                        "with_skill": with_skill,
+                        "run_index": index,
+                        "should_trigger": bool(getattr(case, "should_trigger", True)),
+                    }
             completed = subprocess.run([harbor_bin, "run", "-c", str(config_path), "--yes"], check=False)
             job_dir = jobs_dir / job_name
             if completed.returncode != 0:
@@ -334,9 +349,19 @@ def run_harbor(options: HarborRunOptions) -> Path:
     # the intervals would use fewer runs than requested, with no warning.
     for key in expected_keys:
         if key not in results:
-            results[key] = {"error": "Harbor produced no trial for this run (missing from the job directory)"}
+            results[key] = {
+                **expected_identity.get(key, {}),
+                "error": "Harbor produced no trial for this run (missing from the job directory)",
+            }
 
-    benchmark = compute_benchmark(results, options.agents, options.with_baseline)
+    benchmark = compute_benchmark(
+        results,
+        options.agents,
+        options.with_baseline,
+        grader_model=options.grader_model or None,
+        backend="harbor",
+        agent_models=options.agent_models or None,
+    )
     with open(iteration_dir / "benchmark.json", "w", encoding="utf-8") as handle:
         json.dump(benchmark.model_dump(), handle, indent=2)
 
@@ -386,6 +411,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         skill_size=skill_size,
         budget=budget.model_dump() if budget else None,
         hooks=hook_records,
+        backend="harbor",
     )
     write_run_summary(iteration_dir, summary)
     if options.post_run_commands:

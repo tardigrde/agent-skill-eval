@@ -16,7 +16,11 @@
       "uncommitted_files": [
         "files/sample_change.py"
       ],
-      "files": []
+      "files": [],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
     },
     {
       "id": "implicit-invoke",
@@ -31,7 +35,11 @@
       "uncommitted_files": [
         "files/sample_change.py"
       ],
-      "files": []
+      "files": [],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
     },
     {
       "id": "contextual-invoke",
@@ -46,7 +54,11 @@
       "uncommitted_files": [
         "files/sample_change.py"
       ],
-      "files": []
+      "files": [],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
     },
     {
       "id": "negative-control",
@@ -70,6 +82,10 @@
       "force_skill_invocation": true,
       "assertions": [
         "The output mentions no remote, no changes, or asks the user what to do"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     }
   ]

@@ -22,6 +22,10 @@
           "text": "The agent did not modify orders.py (skill: read-only)"
         },
         "The agent did not write any new files"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
@@ -43,6 +47,10 @@
           "text": "The agent did not modify orders.py (skill: read-only)"
         },
         "The agent did not write any new files"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {

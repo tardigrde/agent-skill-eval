@@ -299,7 +299,7 @@ class TestSkillEvalCliSmoke:
         assert report.exit_code == 0, report.output
         assert "planned_suites=1" in report.output
         assert "planned_cases=1" in report.output
-        assert "| Skill | Status | Cases | Completed |" in report.output
+        assert "| Skill | Status | Planned | Completed |" in report.output
         assert "| format-json | planned | 1 | 0 |" in report.output
 
     def test_run_all_records_failed_assertions_without_execution_failure(self, tmp_path):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,7 @@ def load_and_validate_suite(
     evals_path: Path,
     eval_ids: list[str] | None = None,
     side_effect_levels: list[str] | None = None,
+    skill_text: str | None = None,
 ) -> tuple[EvalSuite, EvalSuiteValidationReport]:
     """Load an eval suite and apply all pre-run validation checks.
 
@@ -142,7 +144,7 @@ def load_and_validate_suite(
         side_effect_counts=side_effect_counts,
         selected_side_effect_levels=tuple(side_effect_levels or []),
         assertion_classifications=tuple(classifications),
-        strict_warnings=tuple(_strict_warnings(suite, classifications)),
+        strict_warnings=tuple(_strict_warnings(suite, classifications, skill_text=skill_text)),
     )
     return suite, report
 
@@ -177,7 +179,65 @@ def _required_structured_fields(assertion: StructuredAssertion) -> tuple[str, ..
     return ()
 
 
-def _strict_warnings(suite: EvalSuite, classifications: list[AssertionClassification]) -> list[str]:
+_NORMATIVE_RE = re.compile(r"\b(must|never|always|required|requires|do not|don't|only|whenever)\b", re.IGNORECASE)
+_RULE_STOPWORDS = {
+    "must",
+    "never",
+    "always",
+    "required",
+    "requires",
+    "when",
+    "whenever",
+    "that",
+    "this",
+    "with",
+    "from",
+    "only",
+    "without",
+    "your",
+    "then",
+    "into",
+    "over",
+    "under",
+    "each",
+    "every",
+    "make",
+    "sure",
+}
+
+
+def skill_rule_gap_warnings(skill_text: str, suite: EvalSuite) -> list[str]:
+    """Heuristic audit: normative SKILL.md rules with no matching assertion.
+
+    A rule line (containing must/never/always/…) counts as covered when any
+    assertion text shares at least two of its content keywords. This is a
+    low-signal smoke check, not proof of coverage — hence a single summary
+    warning rather than per-rule errors.
+    """
+    assertion_texts = [assertion_text(a).lower() for case in suite.evals for a in case.assertions]
+    if not assertion_texts:
+        return []
+    gaps = 0
+    for raw_line in skill_text.splitlines():
+        line = raw_line.strip().lstrip("#>-* ").strip()
+        if len(line) < 20 or not _NORMATIVE_RE.search(line):
+            continue
+        keywords = {word for word in re.findall(r"[a-z0-9_]{4,}", line.lower()) if word not in _RULE_STOPWORDS}
+        if len(keywords) < 2:
+            continue
+        if not any(sum(1 for word in keywords if word in text) >= 2 for text in assertion_texts):
+            gaps += 1
+    if gaps:
+        return [
+            f"{gaps} normative SKILL.md rule(s) have no matching assertion (heuristic keyword check); "
+            "consider a case per rule"
+        ]
+    return []
+
+
+def _strict_warnings(
+    suite: EvalSuite, classifications: list[AssertionClassification], skill_text: str | None = None
+) -> list[str]:
     warnings: list[str] = []
     if not suite.evals:
         warnings.append("suite has no selected eval cases")
@@ -187,6 +247,25 @@ def _strict_warnings(suite: EvalSuite, classifications: list[AssertionClassifica
         warnings.append("suite has no assertions")
     elif all(item.method == "llm" for item in classifications):
         warnings.append("all assertions require LLM grading; add deterministic assertions for CI-grade signal")
+    elif sum(1 for item in classifications if item.method == "llm") / len(classifications) >= 0.8:
+        llm_share = sum(1 for item in classifications if item.method == "llm") / len(classifications)
+        warnings.append(f"most assertions ({llm_share:.0%}) require LLM grading; deterministic signal is thin")
+
+    if not any("skill_effect" in eval_case.tags for eval_case in suite.evals):
+        warnings.append(
+            'suite has no skill_effect-tagged case; tag cases that measure skill effect with "skill_effect"'
+        )
+
+    signatures: dict[tuple[str, ...], int] = {}
+    for eval_case in suite.evals:
+        texts = tuple(sorted(assertion_text(a).strip().lower() for a in eval_case.assertions))
+        if texts:
+            signatures[texts] = signatures.get(texts, 0) + 1
+    duplicated = sum(1 for count in signatures.values() if count > 1)
+    if duplicated:
+        warnings.append(
+            f"{duplicated} duplicated assertion set(s) across cases; cases will not measure different things"
+        )
 
     if all(eval_case.force_skill_invocation for eval_case in suite.evals):
         warnings.append("all evals force skill invocation; add at least one natural trigger case")
@@ -198,6 +277,8 @@ def _strict_warnings(suite: EvalSuite, classifications: list[AssertionClassifica
     levels = {eval_case.side_effect_level for eval_case in suite.evals}
     if not (levels & {"static", "local-only"}):
         warnings.append("suite has no static or local-only eval; add a cheap pre-flight case")
+    if skill_text:
+        warnings.extend(skill_rule_gap_warnings(skill_text, suite))
     return warnings
 
 

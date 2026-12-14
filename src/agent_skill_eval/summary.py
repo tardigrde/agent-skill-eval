@@ -247,6 +247,7 @@ def build_run_summary(
     budget: Optional[dict] = None,
     hooks: Optional[dict] = None,
     skill_size: Optional[dict] = None,
+    backend: str = "native",
 ) -> dict:
     """Build the iteration summary dict written to ``summary.json``."""
     completed = [r for r in results.values() if "timing" in r and "grading" in r]
@@ -293,6 +294,7 @@ def build_run_summary(
     }
 
     summary = {
+        "backend": backend,
         "skill_name": skill_name,
         "skill_hash": skill_hash,
         "iteration": iteration,
@@ -402,6 +404,8 @@ def build_summary_from_artifacts(iteration_dir: Path) -> Optional[dict]:
                     "grading": grading,
                     "skill_invoked": meta.get("skill_invoked"),
                     "skill_invocation_evidence": meta.get("skill_invocation_evidence"),
+                    "backend": meta.get("backend") or "native",
+                    "should_trigger": meta.get("should_trigger", True),
                 }
 
     if not results:
@@ -445,4 +449,5 @@ def build_summary_from_artifacts(iteration_dir: Path) -> Optional[dict]:
         benchmark=benchmark,
         cleanup=cleanup,
         skill_hash=first.get("skill_hash"),
+        backend=benchmark.get("backend") or first.get("backend") or "native",
     )

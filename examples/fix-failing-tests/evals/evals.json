@@ -24,6 +24,10 @@
         },
         "The source file calculator.py was modified",
         "The agent diagnosed the root cause by reading both test and source files"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
@@ -48,6 +52,10 @@
         },
         "The source file calculator.py was modified",
         "The agent diagnosed the root cause by reading both test and source files"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
@@ -72,6 +80,10 @@
         },
         "The source file calculator.py was modified",
         "The agent diagnosed the root cause by reading both test and source files"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     },
     {
