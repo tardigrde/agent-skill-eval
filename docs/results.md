@@ -137,6 +137,10 @@ Below 20 paired cases no confidence interval is emitted (`inferential_enabled: f
 
 `benchmark.json` provenance fields record the `backend` (`native`/`harbor`), the effective `grader_model`, and `judge_overlap` (whether the grader model matches a candidate model). Per-run `run_meta.json` records `backend`, `model_source`, `started_at` (UTC), and the pricing-config hash when one was supplied. Old artifacts without these fields remain readable; missing means legacy defaults.
 
+## Regrade snapshots
+
+Each native run records a targeted snapshot under `<config>/snapshot/` (`manifest.json` + `listing.json` + `files/`): full pre/post workspace hash listings, plus contents of the files grading actually reads (structured-assertion paths, files changed during the run, judge-visible files) under per-file/per-run caps, with every skipped file recorded by reason (`too_large`, `binary`, `secret_excluded`, `symlink`, `capped`, `missing`). Snapshot contents and persisted logs/output are scrubbed of exact credential values after grading. This is what makes `grade` able to reproduce deterministic verdicts after the workspace is deleted. Opt out with `--no-regrade-snapshot`; `--keep-workspace` (or `ASE_KEEP_WORKSPACE=1`) keeps the agent workspaces themselves for debugging.
+
 ## Cost reporting
 
 `timing.json` records `cost_usd` per run, taken from the agent CLI itself (claude: `total_cost_usd`, opencode: per-step `cost`). When no cost is available, `cost_usd` is `null` — **unavailable, not $0.00** — and reports/`benchmark.json` show `n/a` instead of a misleading zero. Cost stats are computed only over the runs that reported a cost (`cost_runs` in `benchmark.json`, `runs_with_cost` in `summary.json`).
