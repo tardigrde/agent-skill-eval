@@ -24,7 +24,8 @@ class TestLLMGraderClient:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
         grader = LLMGrader()
-        with pytest.raises(OpenAIError, match="OPENROUTER_API_KEY or OPENAI_API_KEY not set"):
+        # Default endpoint is OpenRouter, pinned to its own key (Phase 0 B3).
+        with pytest.raises(OpenAIError, match="OPENROUTER_API_KEY not set"):
             _ = grader.client
 
     def test_uses_openrouter_api_key(self, monkeypatch):
@@ -34,11 +35,22 @@ class TestLLMGraderClient:
         grader = LLMGrader()
         assert grader.client.api_key == "or-key"
 
-    def test_falls_back_to_openai_api_key(self, monkeypatch):
+    def test_openai_key_not_sent_to_default_openrouter_endpoint(self, monkeypatch):
+        # Regression (Phase 0 B3): with no base URL configured the client
+        # talks to OpenRouter, so an OpenAI key must not be resolved for it.
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.setenv("OPENAI_API_KEY", "oa-key")
 
         grader = LLMGrader()
+        with pytest.raises(OpenAIError, match="OPENROUTER_API_KEY not set"):
+            _ = grader.client
+        assert LLMGrader.has_credentials() is False
+
+    def test_openai_key_used_for_openai_endpoint(self, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        monkeypatch.setenv("OPENAI_API_KEY", "oa-key")
+
+        grader = LLMGrader(base_url="https://api.openai.com/v1")
         assert grader.client.api_key == "oa-key"
 
     def test_uses_api_key_file(self, tmp_path, monkeypatch):
@@ -77,7 +89,7 @@ class TestLLMGraderClient:
         assert "custom.api" in str(grader.client.base_url)
 
     def test_default_base_url_is_openrouter(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "key")
         grader = LLMGrader()
         assert "openrouter.ai" in str(grader.client.base_url)
 
@@ -88,7 +100,7 @@ class TestLLMGraderClient:
         assert "env-base.api" in str(grader.client.base_url)
 
     def test_client_is_cached(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "key")
         grader = LLMGrader()
         client1 = grader.client
         client2 = grader.client
@@ -907,7 +919,11 @@ class TestGraderCliAndManifest:
         _append_manifest_rerun_context(args, {"grader_model": "some/model"}, "opencode")
         assert args[args.index("--grader-api") + 1] == "chat-completions"
 
-    def test_validate_codex_sandbox(self):
+    def test_validate_codex_sandbox(self, monkeypatch):
+        # Outside CI the explicit value is accepted (CI=true in GitHub
+        # Actions would trip the Phase 0 danger-full-access gate).
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
         assert _validate_codex_sandbox("danger-full-access") == "danger-full-access"
         assert _validate_codex_sandbox(None) is None
         with pytest.raises(typer.Exit) as excinfo:

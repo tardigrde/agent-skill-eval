@@ -72,9 +72,16 @@ def _copy_fixtures(task_dir: Path, fixture_map: dict[str, Path]) -> bool:
     if not fixture_map:
         return False
     root = task_dir / "environment" / "fixtures"
+    root_resolved = root.resolve(strict=False)
     for target, source in sorted(fixture_map.items()):
+        if ".git" in Path(target).parts:
+            raise ValueError(f"Refusing fixture target inside .git: {target!r}")
         destination = root / target
+        if not destination.resolve(strict=False).is_relative_to(root_resolved):
+            raise ValueError(f"Refusing fixture destination outside the fixtures root: {target!r}")
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if not destination.resolve(strict=False).is_relative_to(root_resolved):
+            raise ValueError(f"Refusing fixture destination outside the fixtures root: {target!r}")
         shutil.copy2(source, destination)
     return True
 
@@ -120,6 +127,7 @@ def export_suite(
     eval_ids: list[str] | None = None,
     side_effect_levels: list[str] | None = None,
     force: bool = False,
+    allow_external_skill_links: bool = False,
 ) -> HarborExportManifest:
     """Write one Harbor task per eval case and return the export manifest."""
     evals_path = evals_path.resolve()
@@ -131,7 +139,7 @@ def export_suite(
     if not _IMAGE_RE.fullmatch(base_image):
         raise ValueError("--base-image contains unsupported characters")
 
-    installer = SkillInstaller(skill_path)
+    installer = SkillInstaller(skill_path, allow_external_skill_links=allow_external_skill_links)
     problems = installer.frontmatter_problems()
     if problems:
         raise ValueError("Skill is not usable: " + "; ".join(problems))

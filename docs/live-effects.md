@@ -40,7 +40,9 @@ Set `side_effect_level` on every case:
 
 Start with `static` and `local-only`. Add `live-safe` only after the local cases
 prove the workflow shape. Treat `live-external` as a release candidate check,
-not an inner loop.
+not an inner loop. On the native backend, starting `live-external` cases
+prints a prominent warning (it still runs); use Harbor for publishable
+live claims.
 
 ### 2. Make the source repo disposable
 

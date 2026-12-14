@@ -14,9 +14,23 @@ def build_fixture_file_map(evals_dir: Path, file_paths: list[str]) -> dict[str, 
     """
     strip_case_prefix = _single_case_prefix(file_paths)
     fixture_files: dict[str, Path] = {}
+    root = evals_dir.resolve(strict=False)
     for file_path in file_paths:
         target = workspace_fixture_path(file_path, strip_case_prefix=strip_case_prefix)
-        fixture_files[target.as_posix()] = evals_dir / file_path
+        source = evals_dir / file_path
+        # Source-side root check (Phase 0 B2): a fixture symlink must not
+        # smuggle host files outside the evals tree into the workspace.
+        resolved_source = source.resolve(strict=False)
+        if not resolved_source.is_relative_to(root):
+            raise ValueError(f"Fixture {file_path!r} resolves outside the evals directory {root}; refusing to copy it")
+        if source.is_dir():
+            for item in source.rglob("*"):
+                if not item.resolve(strict=False).is_relative_to(root):
+                    raise ValueError(
+                        f"Fixture {file_path!r} contains {item} resolving outside the evals directory "
+                        f"{root}; refusing to copy it"
+                    )
+        fixture_files[target.as_posix()] = source
     return fixture_files
 
 

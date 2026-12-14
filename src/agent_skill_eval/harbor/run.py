@@ -15,7 +15,7 @@ from typing import Optional
 import yaml
 
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
-from agent_skill_eval.graders import resolve_grader_api
+from agent_skill_eval.graders import resolve_grader_api, validate_base_url
 from agent_skill_eval.harbor import require_harbor
 from agent_skill_eval.harbor.export import export_suite
 from agent_skill_eval.harbor.importer import import_job
@@ -79,12 +79,16 @@ class HarborRunOptions:
     # host against this repo, before and after the Harbor jobs.
     source_repo: Optional[str] = None
     grader_api: Optional[str] = None
+    allow_external_skill_links: bool = False
+    allow_insecure_base_url: bool = False
 
     def __post_init__(self) -> None:
         # Resolve once so recorded metadata, the credential gate, and the
         # grader that runs all agree on the effective API shape. An invalid
         # shape also fails here, before any Harbor job starts.
         self.grader_base_url, self.grader_api = resolve_grader_api(self.grader_api, self.grader_base_url)
+        validate_base_url(self.grader_base_url, allow_insecure=self.allow_insecure_base_url, what="grader base URL")
+        validate_base_url(self.agent_base_url, allow_insecure=self.allow_insecure_base_url, what="harness base URL")
 
 
 def _slug(value: str) -> str:
@@ -185,7 +189,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         raise ValueError(f"The Harbor backend needs an explicit model for each agent: {flags}")
 
     skill_path = options.skill_path.resolve()
-    installer = SkillInstaller(skill_path)
+    installer = SkillInstaller(skill_path, allow_external_skill_links=options.allow_external_skill_links)
     skill_hash = installer.content_hash()
     skill_size = installer.size_metrics()
     skill_name = installer.skill_name
@@ -208,6 +212,7 @@ def run_harbor(options: HarborRunOptions) -> Path:
         eval_ids=options.eval_ids,
         side_effect_levels=options.side_effect_levels,
         force=True,
+        allow_external_skill_links=options.allow_external_skill_links,
     )
     tasks_dir = export_dir / "tasks"
     configs_dir = harbor_dir / "configs"
@@ -411,4 +416,5 @@ def _make_grader(options: HarborRunOptions):
         api_key_file=options.grader_key_file,
         allowed_models=options.grader_allowed_models,
         api=options.grader_api,
+        allow_insecure_base_url=options.allow_insecure_base_url,
     )

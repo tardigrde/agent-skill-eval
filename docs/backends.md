@@ -28,6 +28,14 @@ default, and `no-network` during the agent run with an inference-host allowlist.
 
 The native runner stays as the quick mode. It is faster to debug, but it is
 **not isolated**. Do not use it for results you intend to publish.
+
+Treat native as **trusted-skill-only**: the agent runs on your host with
+your credentials available, so only run skills you trust on it. Grader-only
+variables (`RESPONSES_API_*`, `AGENTIC_CHAT_*`) are stripped from candidate
+environments, but that is not isolation — use Harbor for untrusted skills
+and for any publishable claim. Starting `live-external` cases on native
+prints a warning naming those cases; Harbor is required for publishable
+live claims.
 ## `export-harbor`
 
 ```bash

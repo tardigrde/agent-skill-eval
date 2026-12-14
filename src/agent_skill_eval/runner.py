@@ -18,7 +18,13 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from agent_skill_eval import __version__
 from agent_skill_eval.analysis import percentile, safe_eval_dir, wilson_interval
 from agent_skill_eval.fixtures import build_fixture_file_map
-from agent_skill_eval.git_state import capture_git_state, github_repo_slug, repo_project_path, repo_provider
+from agent_skill_eval.git_state import (
+    capture_git_state,
+    github_repo_slug,
+    repo_project_path,
+    repo_provider,
+    safe_git_env,
+)
 from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     LLMGrader,
@@ -81,6 +87,8 @@ class EvalRunner:
         reasoning_effort: Optional[str] = None,
         grader_api: Optional[str] = None,
         codex_sandbox: Optional[str] = None,
+        allow_external_skill_links: bool = False,
+        allow_insecure_base_url: bool = False,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -109,12 +117,14 @@ class EvalRunner:
         self.post_run_commands = post_run_commands or []
         self.reasoning_effort = reasoning_effort
         self.codex_sandbox = codex_sandbox
+        self.allow_external_skill_links = allow_external_skill_links
+        self.allow_insecure_base_url = allow_insecure_base_url
 
         self.run_id = uuid.uuid4().hex[:8]
         # One version probe per agent for the whole suite; recorded in every
         # run_meta.json so results are attributable to an exact CLI build.
         self._cli_versions: dict[AgentType, Optional[str]] = {a: get_cli_version(a) for a in self.agents}
-        self.skill_installer = SkillInstaller(skill_path)
+        self.skill_installer = SkillInstaller(skill_path, allow_external_skill_links=allow_external_skill_links)
         self.skill_hash = self.skill_installer.content_hash()
         self.skill_size = self.skill_installer.size_metrics()
         self.suite = self._load_suite()
@@ -127,6 +137,7 @@ class EvalRunner:
                 api_key_file=grader_key_file,
                 allowed_models=grader_allowed_models,
                 api=self.grader_api,
+                allow_insecure_base_url=allow_insecure_base_url,
             )
             if grader_model
             else None
@@ -161,6 +172,17 @@ class EvalRunner:
                     f"[yellow]Warning: --reasoning-effort is not supported by {', '.join(unsupported)}; "
                     f"those agents run on their own local defaults (run_meta.json records null)[/yellow]"
                 )
+
+        live_external = [str(e.id) for e in self.suite.evals if e.side_effect_level == "live-external"]
+        if live_external:
+            # Native backend is the host workspace, not isolated. Warn and
+            # document (locked decision D2); never refuse. Harbor is the
+            # publishable path for live claims.
+            console.print(
+                "[yellow]Warning: native backend will run live-external case(s) "
+                f"{', '.join(live_external)} on the host workspace without isolation. "
+                "Use the Harbor backend for publishable live claims.[/yellow]"
+            )
 
         hook_env = self._suite_hook_env(iteration_dir, iteration)
         hook_records: dict[str, list[dict]] = {"pre_run": [], "post_run": []}
@@ -467,6 +489,7 @@ class EvalRunner:
                     cwd=workspace,
                     capture_output=True,
                     check=False,
+                    env=safe_git_env(workspace),
                 )
             record("fixtures_staged", count=len(fixture_files))
 
@@ -481,6 +504,7 @@ class EvalRunner:
             pricing=self.pricing,
             reasoning_effort=self.reasoning_effort,
             codex_sandbox=self.codex_sandbox,
+            allow_insecure_base_url=self.allow_insecure_base_url,
         )
 
         prompt = self._build_prompt(eval_case, with_skill)
@@ -563,7 +587,7 @@ class EvalRunner:
             # The value the harness actually applied: None for agents that
             # cannot pass it through (they run on their own local defaults).
             reasoning_effort=(self.reasoning_effort if HARNESSES[agent_type].supports_reasoning_effort else None),
-            codex_sandbox=(self.codex_sandbox if agent_type == AgentType.CODEX else None),
+            codex_sandbox=((self.codex_sandbox or "workspace-write") if agent_type == AgentType.CODEX else None),
             base_url=self.harness_base_url,
             harness_version=__version__,
             agent_cli_version=self._cli_versions.get(agent_type),

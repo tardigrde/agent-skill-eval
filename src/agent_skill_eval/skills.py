@@ -21,12 +21,83 @@ SKILL_PATHS = {
 
 
 class SkillInstaller:
-    def __init__(self, skill_path: Path):
+    def __init__(self, skill_path: Path, allow_external_skill_links: bool = False):
         self.skill_path = skill_path
         self.skill_name = skill_path.name
         self.skill_md = skill_path / "SKILL.md"
+        # SKILL.md itself may be reached through a symlinked skill directory
+        # (a skill-farm checkout); content checks resolve against the real
+        # root so internal links stay allowed.
+        self._resolved_root = skill_path.resolve(strict=False)
+        self.allow_external_skill_links = allow_external_skill_links
         if not self.skill_md.exists():
             raise FileNotFoundError(f"SKILL.md not found in {skill_path}")
+        if not allow_external_skill_links:
+            # SKILL.md reached through a link to outside the root is refused
+            # here, before any frontmatter read follows the link.
+            if not self.skill_md.resolve(strict=False).is_relative_to(self._resolved_root):
+                raise ValueError(
+                    f"SKILL.md resolves outside the skill root {self._resolved_root}; "
+                    "refusing to read/install it (pass --allow-external-skill-links to allow external links)"
+                )
+
+    def _check_source_within_root(self, path: Path) -> None:
+        """Reject source paths resolving outside the resolved skill root.
+
+        Applied in content hashing/size paths as well as at copy time, so
+        hashing never reads outside the declared skill tree before install
+        gets a chance to refuse. ``--allow-external-skill-links`` opts out
+        for monorepo layouts that link to shared sibling directories.
+        """
+        if self.allow_external_skill_links:
+            return
+        resolved = path.resolve(strict=False)
+        if not resolved.is_relative_to(self._resolved_root):
+            raise ValueError(
+                f"Skill path {path} resolves outside the skill root {self._resolved_root}; "
+                "refusing to read/install it (pass --allow-external-skill-links to allow external links)"
+            )
+
+    @staticmethod
+    def _assert_dest_within(workspace: Path, dest: Path) -> None:
+        root = workspace.resolve()
+        resolved = dest.resolve(strict=False)
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Refusing to install skill outside the workspace: {dest} resolves to {resolved}")
+
+    def audit_counts(self) -> dict[str, int]:
+        """Counts of symlinks, executables, and binary files in content.
+
+        Surfaced by ``validate``/``doctor`` so operators see what a skill
+        tree brings before a run. Never raises for external links: it
+        reports them instead.
+        """
+        counts = {"symlinks": 0, "external_links": 0, "executables": 0, "binaries": 0}
+        files, _dirs, symlink_dirs = self._walk_content(validate=False)
+
+        def note_link(path: Path) -> None:
+            counts["symlinks"] += 1
+            if not path.resolve(strict=False).is_relative_to(self._resolved_root):
+                counts["external_links"] += 1
+
+        for path in symlink_dirs:
+            note_link(path)
+        for path in files:
+            if path.is_symlink():
+                note_link(path)
+            try:
+                if path.stat().st_mode & 0o111:
+                    counts["executables"] += 1
+            except OSError:
+                continue
+            try:
+                with path.open("rb") as handle:
+                    head = handle.read(8192)
+            except OSError:
+                continue
+            if b"\0" in head:
+                counts["binaries"] += 1
+        return counts
 
     def _frontmatter(self) -> tuple[dict | None, list[str]]:
         text = self.skill_md.read_text()
@@ -134,16 +205,60 @@ class SkillInstaller:
             return text
         return parts[2].strip()
 
-    def _content_files(self) -> list[Path]:
-        ignored_dirs = {"evals", "__pycache__", ".git"}
+    _IGNORED_DIRS = {"evals", "__pycache__", ".git"}
+
+    def _walk_content(self, validate: bool = True) -> tuple[list[Path], list[Path], list[Path]]:
+        """Walk exactly the set install will copy: (files, dirs, symlink_dirs).
+
+        Ignored directory names are pruned at any depth (matching install),
+        symlinked directories are followed (with an ancestor cycle guard),
+        and every entered path is source-checked when ``validate`` — so
+        the hashed/audited set cannot diverge from the installed set.
+        Non-regular files (fifos, sockets, devices) are skipped.
+        """
         files: list[Path] = []
-        for path in sorted(self.skill_path.rglob("*")):
-            if path.is_dir():
-                continue
-            if any(part in ignored_dirs for part in path.relative_to(self.skill_path).parts):
-                continue
-            files.append(path)
-        return files
+        dirs: list[Path] = []
+        symlink_dirs: list[Path] = []
+
+        def visit(logical_dir: Path, ancestors: frozenset[Path]) -> None:
+            try:
+                entries = sorted(logical_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                return
+            for entry in entries:
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                if is_dir:
+                    if entry.name in self._IGNORED_DIRS:
+                        continue
+                    if validate:
+                        self._check_source_within_root(entry)
+                    if entry.is_symlink():
+                        symlink_dirs.append(entry)
+                    resolved = entry.resolve(strict=False)
+                    if resolved in ancestors:
+                        continue
+                    dirs.append(entry)
+                    visit(entry, ancestors | {resolved})
+                else:
+                    if not entry.is_file():
+                        continue
+                    if validate:
+                        self._check_source_within_root(entry)
+                    files.append(entry)
+
+        visit(self.skill_path, frozenset({self._resolved_root}))
+        return files, dirs, symlink_dirs
+
+    def _content_files(self, validate: bool = True) -> list[Path]:
+        files, _dirs, _link_dirs = self._walk_content(validate=validate)
+        return sorted(files, key=lambda p: p.relative_to(self.skill_path).as_posix())
+
+    def _content_dirs(self, validate: bool = True) -> list[Path]:
+        _files, dirs, _link_dirs = self._walk_content(validate=validate)
+        return sorted(dirs, key=lambda p: p.relative_to(self.skill_path).as_posix())
 
     def install_targets(self, workspace: Path, agent_type: AgentType) -> list[Path]:
         """Directories this install would write, primary target first."""
@@ -151,19 +266,30 @@ class SkillInstaller:
 
     def install(self, workspace: Path, agent_type: AgentType) -> Path:
         installed_to = None
+        # Copy exactly the walked content set (files + dirs), file by file:
+        # the hashed set and the installed set are the same by construction,
+        # ignored dirs are pruned at any depth, and symlinked source dirs
+        # contribute their files (already source-checked) as regular copies.
+        content_files = self._content_files()
+        content_dirs = self._content_dirs()
 
         for dest_base in self.install_targets(workspace, agent_type):
+            self._assert_dest_within(workspace, dest_base)
             dest_base.mkdir(parents=True, exist_ok=True)
+            self._assert_dest_within(workspace, dest_base)
 
-            shutil.copy2(self.skill_md, dest_base / "SKILL.md")
+            for src_dir in content_dirs:
+                dest_dir = dest_base / src_dir.relative_to(self.skill_path)
+                self._assert_dest_within(workspace, dest_dir)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                self._assert_dest_within(workspace, dest_dir)
 
-            for item in self.skill_path.iterdir():
-                if item.name == "SKILL.md":
-                    continue
-                if item.is_file():
-                    shutil.copy2(item, dest_base / item.name)
-                elif item.is_dir() and item.name not in ("evals", "__pycache__", ".git"):
-                    shutil.copytree(item, dest_base / item.name, dirs_exist_ok=True)
+            for src_file in content_files:
+                dest_file = dest_base / src_file.relative_to(self.skill_path)
+                self._assert_dest_within(workspace, dest_file)
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                self._assert_dest_within(workspace, dest_file)
+                shutil.copy2(src_file, dest_file)
 
             if installed_to is None:
                 installed_to = dest_base
