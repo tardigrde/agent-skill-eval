@@ -1816,7 +1816,43 @@ class LLMGrader:
                     parts.append(part_text or "")
         return "".join(parts), ", ".join(diagnostic_parts)
 
-    def _snapshot_judge_context(self, snapshot: dict) -> tuple[str, str]:
+    def _state_diff_summary(self, output_dir: Path) -> str | None:
+        """Capped recorded git-state diff for the judge (Phase 3 item 21).
+
+        Deterministic summary from the recorded pre/post snapshots —
+        the same inputs deterministic grading uses — so the judge can
+        attribute branches/commits/PRs without re-deriving them from
+        file contents. Returns None when recorded states are unavailable.
+        """
+        pre = _load_state(output_dir / "pre_state.json")
+        post = _load_state(output_dir / "post_state.json")
+        if pre is None or post is None:
+            return None
+        diff = state_diff(pre, post)
+
+        def capped(values, limit=20) -> str:
+            items = [str(v) for v in values]
+            text = ", ".join(items[:limit])
+            if len(items) > limit:
+                text += f", ... (+{len(items) - limit} more)"
+            return text or "none"
+
+        lines = [
+            f"new branches: {capped(diff.get('new_branches') or [])}",
+            f"new remote branches: {capped(diff.get('new_remote_branches') or [])}",
+            f"current branch: {diff.get('current_branch') or 'unknown'}"
+            f" (changed: {bool(diff.get('current_branch_changed'))})",
+            f"head advanced: {bool(diff.get('head_advanced'))}",
+            f"new commits: {capped(diff.get('new_commits') or [])}",
+            f"new open PRs/MRs: {capped([p.get('number') for p in diff.get('new_open_prs') or []])}",
+            f"changed files at snapshot: {capped(sorted(set(post.changed_files)))}",
+            f"eval branch: {diff.get('eval_branch') or 'none'}"
+            f" (pushed: {bool(diff.get('eval_branch_pushed'))},"
+            f" matches head: {bool(diff.get('eval_branch_pushed_matches_head'))})",
+        ]
+        return "\n".join(lines)
+
+    def _snapshot_judge_context(self, snapshot: dict, output_dir: Path | None = None) -> tuple[str, str]:
         """Judge listing/contents from a regrade snapshot (workspace gone).
 
         Mirrors the live judge inputs: excluded dirs and symlinks are
@@ -1835,6 +1871,10 @@ class LLMGrader:
         ]
         lines = [f"{str(e.get('path'))!r} ({e.get('size', 0)} bytes)" for e in entries[:50]]
         file_listing = "\n".join(lines) if lines else "(empty workspace)"
+        if output_dir is not None:
+            diff_summary = self._state_diff_summary(output_dir)
+            if diff_summary:
+                file_listing += "\n\nRecorded state diff (pre/post snapshots):\n" + diff_summary
         manifest = snapshot.get("manifest") or {}
         files_root = (snapshot["dir"] / "files").resolve(strict=False)
         sections = []
@@ -1868,7 +1908,7 @@ class LLMGrader:
             return []
 
         if snapshot is not None:
-            file_listing, file_contents = self._snapshot_judge_context(snapshot)
+            file_listing, file_contents = self._snapshot_judge_context(snapshot, output_dir)
         else:
             workspace = _resolve_workspace_path(output_dir, workspace)
             file_listing = self._list_workspace_files(workspace)

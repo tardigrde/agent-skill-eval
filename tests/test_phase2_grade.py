@@ -38,6 +38,40 @@ def _entry(path, sha="abc", size=3):
     return {"path": path, "type": "file", "size": size, "sha256": sha, "mode": 420}
 
 
+class TestJudgeStateDiff:
+    def test_snapshot_judge_prompt_includes_state_diff(self, tmp_path):
+        from types import SimpleNamespace
+
+        from agent_skill_eval.graders import LLMGrader
+
+        snap = _snapshot(tmp_path, files={"out.txt": "hello"})
+        pre = GitStateSnapshot(current_branch="main", head_sha="aaa")
+        post = GitStateSnapshot(
+            current_branch="feature/x",
+            head_sha="bbb",
+            local_branches=["main", "feature/x"],
+            commits=["bbb subject"],
+            commit_shas=["bbb"],
+            changed_files=["out.txt"],
+        )
+        (tmp_path / "pre_state.json").write_text(pre.model_dump_json())
+        (tmp_path / "post_state.json").write_text(post.model_dump_json())
+        captured = {}
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"results": []}'))])
+
+        grader = LLMGrader(model="m", base_url="https://openrouter.ai/api/v1")
+        grader._client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        grader.grade(["something happened"], "out", tmp_path, "expected", snapshot=snap)
+        prompt = captured["messages"][1]["content"]
+        assert "Recorded state diff" in prompt
+        assert "feature/x" in prompt
+        assert "out.txt" in prompt
+
+
 class TestSnapshotStructured:
     def test_file_contains_from_snapshot(self, tmp_path):
         snap = _snapshot(tmp_path, files={"out.txt": "hello world"})
