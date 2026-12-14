@@ -51,15 +51,32 @@ from agent_skill_eval.models import (
     PairedCaseStats,
     RunMeta,
     StatsPair,
+    StructuredAssertion,
     TimingData,
 )
 from agent_skill_eval.progress import ProgressLog, format_tokens, run_label
+from agent_skill_eval.redaction import credential_values, redact_file
 from agent_skill_eval.skills import SkillInstaller
+from agent_skill_eval.snapshot import capture_snapshot, fixture_hashes, list_workspace
 from agent_skill_eval.summary import build_run_summary, is_full_pass, write_run_summary
 from agent_skill_eval.validation import EvalSuiteValidationReport, load_and_validate_suite
 from agent_skill_eval.workspace import WorkspaceManager
 
 console = Console()
+
+
+def eval_case_hash(eval_case: EvalCase) -> str:
+    """Canonical content hash of one eval case (Phase 2 fingerprint input)."""
+    canonical = json.dumps(eval_case.model_dump(mode="json"), sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _structured_paths(eval_case: EvalCase) -> list[str]:
+    paths: list[str] = []
+    for assertion in eval_case.assertions:
+        if isinstance(assertion, StructuredAssertion) and assertion.path:
+            paths.append(assertion.path)
+    return paths
 
 
 class EvalRunner:
@@ -93,6 +110,8 @@ class EvalRunner:
         codex_sandbox: Optional[str] = None,
         allow_external_skill_links: bool = False,
         allow_insecure_base_url: bool = False,
+        regrade_snapshot: bool = True,
+        keep_workspace: bool = False,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -128,6 +147,8 @@ class EvalRunner:
         self.codex_sandbox = codex_sandbox
         self.allow_external_skill_links = allow_external_skill_links
         self.allow_insecure_base_url = allow_insecure_base_url
+        self.regrade_snapshot = regrade_snapshot
+        self.keep_workspace = keep_workspace
 
         self.run_id = uuid.uuid4().hex[:8]
         # One version probe per agent for the whole suite; recorded in every
@@ -481,12 +502,14 @@ class EvalRunner:
         workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
+        snapshot_fixture_files = dict(fixture_files)
         if eval_case.uncommitted_files:
             uncommitted_files = build_fixture_file_map(
                 self.evals_path.parent,
                 eval_case.uncommitted_files,
             )
             self.workspace_mgr.copy_files(workspace, uncommitted_files)
+            snapshot_fixture_files.update(uncommitted_files)
             record("uncommitted_fixtures_copied", count=len(uncommitted_files))
 
         if with_skill:
@@ -518,6 +541,14 @@ class EvalRunner:
                     env=safe_git_env(workspace),
                 )
             record("fixtures_staged", count=len(fixture_files))
+
+        # Pre-run hash listing (Phase 2): captured after fixtures, skill
+        # install, and staging — the exact state the agent starts from.
+        pre_listing: list[dict] = []
+        pre_listing_truncated = False
+        if self.regrade_snapshot:
+            pre_listing, pre_listing_truncated = list_workspace(workspace)
+            record("snapshot_pre_listing", entries=len(pre_listing), truncated=pre_listing_truncated)
 
         model = self.agent_models.get(agent_type)
         harness = get_harness(
@@ -691,7 +722,43 @@ class EvalRunner:
             pr_numbers=cleanup_entry.pr_numbers,
         )
 
-        if os.environ.get("ASE_KEEP_WORKSPACE"):
+        # Post-grade, pre-cleanup (Phase 2): capture the targeted regrade
+        # snapshot while the workspace still exists, then redact exact
+        # credential values from persisted artifacts. Grading above used
+        # the real values in memory; only on-disk copies are scrubbed.
+        secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
+        if self.regrade_snapshot:
+            manifest = capture_snapshot(
+                workspace=workspace,
+                config_dir=output_dir.parent,
+                eval_id=str(eval_case.id),
+                agent=agent_type.value,
+                with_skill=with_skill,
+                run_index=run_index,
+                skill_name=self.suite.skill_name,
+                skill_hash=self.skill_hash,
+                eval_case_hash=eval_case_hash(eval_case),
+                fixture_hash_map=fixture_hashes(snapshot_fixture_files),
+                structured_paths=_structured_paths(eval_case),
+                changed_files=list(post_state.changed_files),
+                pre_listing=pre_listing,
+                pre_truncated=pre_listing_truncated,
+                grader_key_file=self.grader_key_file,
+                values=secret_values,
+            )
+            record(
+                "snapshot_captured",
+                files=len(manifest["files"]),
+                skipped=len(manifest["skipped"]),
+                redactions=manifest["redactions"],
+            )
+        redaction_count = sum(
+            redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log", "output.txt")
+        )
+        if redaction_count:
+            record("artifacts_redacted", count=redaction_count)
+
+        if self.keep_workspace or os.environ.get("ASE_KEEP_WORKSPACE"):
             console.print(f"  [dim]Workspace kept: {workspace}[/dim]")
             record("workspace_kept", path=str(workspace))
         else:
@@ -700,6 +767,7 @@ class EvalRunner:
 
         with open(output_dir.parent / "trajectory.json", "w", encoding="utf-8") as f:
             json.dump(trajectory, f, indent=2)
+        redact_file(output_dir.parent / "trajectory.json", secret_values)
 
         cost_str = f"{timing.cost_usd:.4f} USD" if timing.cost_usd is not None else "n/a"
         reasoning_str = (

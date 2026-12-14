@@ -331,6 +331,13 @@ class AssertionResult(BaseModel):
     evidence: str
     method: str = "deterministic"
     skipped: bool = False
+    # Where the grading evidence came from (Phase 2, additive):
+    # "live" (original run against the workspace), "snapshot" (recorded
+    # snapshot contents), "git-state" (recorded pre/post snapshots),
+    # "log" (persisted agent logs), "carried" (verdict preserved from the
+    # original grading, e.g. hook results on regrade). Legacy artifacts
+    # without the field read as "live".
+    evidence_source: str = "live"
 
 
 class GradingResult(BaseModel):

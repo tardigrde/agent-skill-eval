@@ -456,6 +456,16 @@ def run(
         "--allow-external-skill-links",
         help="Allow skill files that are symlinks to locations outside the skill directory",
     ),
+    no_regrade_snapshot: bool = typer.Option(
+        False,
+        "--no-regrade-snapshot",
+        help="Do not capture the per-run regrade snapshot (listing + graded files)",
+    ),
+    keep_workspace: bool = typer.Option(
+        False,
+        "--keep-workspace",
+        help="Keep agent workspaces after the run (same as ASE_KEEP_WORKSPACE=1)",
+    ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace (instead of fresh git init)"
     ),
@@ -720,6 +730,8 @@ def run(
             reasoning_effort=reasoning_effort,
             allow_external_skill_links=allow_external_skill_links,
             allow_insecure_base_url=allow_insecure_base_url,
+            regrade_snapshot=not no_regrade_snapshot,
+            keep_workspace=keep_workspace,
         )
     except (ValueError, EvalSuiteValidationError) as e:
         # Unknown --eval-id, invalid evals.json, etc.: fail before any model call.
@@ -893,6 +905,16 @@ def run_all(
         False,
         "--allow-external-skill-links",
         help="Allow skill files that are symlinks to locations outside the skill directory",
+    ),
+    no_regrade_snapshot: bool = typer.Option(
+        False,
+        "--no-regrade-snapshot",
+        help="Do not capture per-run regrade snapshots (native backend)",
+    ),
+    keep_workspace: bool = typer.Option(
+        False,
+        "--keep-workspace",
+        help="Keep agent workspaces after runs (same as ASE_KEEP_WORKSPACE=1)",
     ),
     source_repo: Optional[str] = typer.Option(
         None, "--source-repo", help="Git repo URL to clone as workspace for each suite"
@@ -1261,6 +1283,8 @@ def run_all(
                 reasoning_effort=reasoning_effort,
                 allow_external_skill_links=allow_external_skill_links,
                 allow_insecure_base_url=allow_insecure_base_url,
+                regrade_snapshot=not no_regrade_snapshot,
+                keep_workspace=keep_workspace,
             )
             result_dir = runner.run(iteration)
         except Exception as e:
