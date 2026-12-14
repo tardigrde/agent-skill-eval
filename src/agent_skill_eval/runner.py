@@ -360,6 +360,53 @@ class EvalRunner:
         with open(iteration_dir / "cleanup.json", "w", encoding="utf-8") as f:
             json.dump(manifest.model_dump(exclude_none=True), f, indent=2)
 
+        # Per-iteration regrade manifest (item 19): indexes every run's
+        # snapshot with its fingerprint, skip reasons, and redaction
+        # counts (snapshot contents + persisted-log redactions).
+        regrade_runs: list[dict] = []
+        for snapshot_manifest_path in sorted(iteration_dir.rglob("snapshot/manifest.json")):
+            try:
+                snap = json.loads(snapshot_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            config_dir = snapshot_manifest_path.parent.parent
+            artifact_redactions = 0
+            trajectory_path = config_dir / "trajectory.json"
+            if trajectory_path.exists():
+                try:
+                    for event in json.loads(trajectory_path.read_text(encoding="utf-8")):
+                        if event.get("event") == "artifacts_redacted":
+                            artifact_redactions += int(event.get("count") or 0)
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+            regrade_runs.append(
+                {
+                    "eval_id": snap.get("eval_id"),
+                    "agent": snap.get("agent"),
+                    "with_skill": snap.get("with_skill"),
+                    "run_index": snap.get("run_index"),
+                    "manifest": str(snapshot_manifest_path.relative_to(iteration_dir)),
+                    "skill_hash": snap.get("skill_hash"),
+                    "eval_case_hash": snap.get("eval_case_hash"),
+                    "fixture_hashes": snap.get("fixture_hashes", {}),
+                    "files": len(snap.get("files", [])),
+                    "skipped": snap.get("skipped", []),
+                    "redactions": int(snap.get("redactions") or 0) + artifact_redactions,
+                }
+            )
+        with open(iteration_dir / "regrade_manifest.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "iteration": iteration,
+                    "skill_name": self.suite.skill_name,
+                    "skill_hash": self.skill_hash,
+                    "runs": regrade_runs,
+                },
+                f,
+                indent=2,
+            )
+
         if self.post_run_commands:
             console.print(f"[cyan]Running {len(self.post_run_commands)} post-run hook(s)...[/cyan]")
             hook_records["post_run"] = run_suite_hooks(
@@ -763,30 +810,63 @@ class EvalRunner:
         # the real values in memory; only on-disk copies are scrubbed.
         secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
         if self.regrade_snapshot:
-            manifest = capture_snapshot(
-                workspace=workspace,
-                config_dir=output_dir.parent,
-                eval_id=str(eval_case.id),
-                agent=agent_type.value,
-                with_skill=with_skill,
-                run_index=run_index,
-                skill_name=self.suite.skill_name,
-                skill_hash=self.skill_hash,
-                eval_case_hash=eval_case_hash(eval_case),
-                fixture_hash_map=fixture_hashes(snapshot_fixture_files),
-                structured_paths=_structured_paths(eval_case),
-                changed_files=list(post_state.changed_files),
-                pre_listing=pre_listing,
-                pre_truncated=pre_listing_truncated,
-                grader_key_file=self.grader_key_file,
-                values=secret_values,
-            )
-            record(
-                "snapshot_captured",
-                files=len(manifest["files"]),
-                skipped=len(manifest["skipped"]),
-                redactions=manifest["redactions"],
-            )
+            # Changed set at capture time: recorded porcelain (pre-hooks)
+            # ∪ current status (post-hooks) ∪ committed diff name list.
+            changed_now = set(post_state.changed_files)
+            try:
+                status_now = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=workspace,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=safe_git_env(workspace),
+                )
+                for line in status_now.stdout.splitlines():
+                    if len(line) >= 4 and line[3:].strip():
+                        changed_now.add(line[3:].strip())
+                if pre_state.head_sha and post_state.head_sha and pre_state.head_sha != post_state.head_sha:
+                    diff_now = subprocess.run(
+                        ["git", "diff", "--name-only", pre_state.head_sha, post_state.head_sha],
+                        cwd=workspace,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env=safe_git_env(workspace),
+                    )
+                    changed_now.update(line.strip() for line in diff_now.stdout.splitlines() if line.strip())
+            except OSError:
+                pass
+            try:
+                manifest = capture_snapshot(
+                    workspace=workspace,
+                    config_dir=output_dir.parent,
+                    eval_id=str(eval_case.id),
+                    agent=agent_type.value,
+                    with_skill=with_skill,
+                    run_index=run_index,
+                    skill_name=self.suite.skill_name,
+                    skill_hash=self.skill_hash,
+                    eval_case_hash=eval_case_hash(eval_case),
+                    fixture_hash_map=fixture_hashes(snapshot_fixture_files),
+                    structured_paths=_structured_paths(eval_case),
+                    changed_files=sorted(changed_now),
+                    pre_listing=pre_listing,
+                    pre_truncated=pre_listing_truncated,
+                    grader_key_file=self.grader_key_file,
+                    values=secret_values,
+                )
+                record(
+                    "snapshot_captured",
+                    files=len(manifest["files"]),
+                    skipped=len(manifest["skipped"]),
+                    redactions=manifest["redactions"],
+                )
+            except Exception as e:
+                # Snapshot capture is an accessory: it must never fail a
+                # graded run (the workspace cleanup below still runs).
+                console.print(f"  [yellow]{escape(f'[{label}]')} snapshot capture failed: {e}[/yellow]")
+                record("snapshot_failed", error=str(e)[:200])
         redaction_count = sum(
             redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log", "output.txt")
         )

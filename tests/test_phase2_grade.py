@@ -87,6 +87,34 @@ class TestSnapshotStructured:
         )
         assert not result2.passed
 
+    def test_git_prose_missing_states_skipped(self, tmp_path):
+        snap = _snapshot(tmp_path)
+        grader = DeterministicGrader(snapshot=snap)
+        [result] = grader.grade(["A new git branch was created"], tmp_path, "")
+        assert result.skipped and result.evidence_source == "git-state"
+
+    def test_command_not_ran_no_logs_skipped(self, tmp_path):
+        snap = _snapshot(tmp_path)
+        [result] = DeterministicGrader(snapshot=snap).grade(
+            [StructuredAssertion(type="command_not_ran", command="git", text="t")], tmp_path, ""
+        )
+        assert result.skipped
+
+    def test_json_path_not_exists_on_deleted_file_passes(self, tmp_path):
+        snap = _snapshot(tmp_path, pre=[_entry("gone.json")], post=[])
+        snap["listing"]["post"] = []
+        [result] = DeterministicGrader(snapshot=snap).grade(
+            [StructuredAssertion(type="json_path_not_exists", path="gone.json", json_path="x", text="t")],
+            tmp_path,
+            "",
+        )
+        assert result.passed
+
+    def test_valid_json_skipped_when_json_skipped_at_capture(self, tmp_path):
+        snap = _snapshot(tmp_path, skipped=[{"path": "big.json", "reason": "too_large"}])
+        [result] = DeterministicGrader(snapshot=snap).grade(["The output is valid JSON"], tmp_path, "not json")
+        assert result.skipped
+
     def test_file_exists_from_listing_even_when_content_skipped(self, tmp_path):
         snap = _snapshot(
             tmp_path,

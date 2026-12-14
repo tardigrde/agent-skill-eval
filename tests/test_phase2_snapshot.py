@@ -185,6 +185,47 @@ class TestRunnerCapture:
         assert result.exit_code == 0, result.output
         assert _find_configs(out) == []
 
+    def test_regrade_manifest_written(self, tmp_path):
+        skill, evals = _make_suite(tmp_path)
+        out = tmp_path / "out"
+        result = CliRunner().invoke(
+            app,
+            [
+                "run",
+                "--skill",
+                str(skill),
+                "--evals",
+                str(evals),
+                "--agent",
+                "fake",
+                "--grader-model",
+                "",
+                "--workspace",
+                str(out),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        manifest_path = next(out.rglob("regrade_manifest.json"))
+        manifest = json.loads(manifest_path.read_text())
+        assert manifest["schema_version"] == 1
+        assert manifest["runs"] and manifest["runs"][0]["files"] >= 2
+
+    def test_secret_path_variants(self, tmp_path):
+        from agent_skill_eval.snapshot import _is_secret_path
+
+        for rel in (
+            "secrets/prod.txt",
+            "config/credentials/prod.json",
+            ".kube/config",
+            ".npmrc",
+            "api-key.json",
+            "token.txt",
+            ".env",
+        ):
+            assert _is_secret_path(rel), rel
+        for rel in (".env.example", "secretary.txt", "notes.txt"):
+            assert not _is_secret_path(rel), rel
+
     def test_keep_workspace_flag(self, tmp_path):
         skill, evals = _make_suite(tmp_path)
         out = tmp_path / "out"

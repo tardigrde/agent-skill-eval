@@ -654,6 +654,11 @@ def run(
 
         if codex_sandbox not in (None, "workspace-write"):
             console.print("[yellow]Warning: --codex-sandbox is ignored for the Harbor backend.[/yellow]")
+        if no_regrade_snapshot or keep_workspace:
+            console.print(
+                "[yellow]Warning: --no-regrade-snapshot/--keep-workspace are native-backend options "
+                "and are ignored on Harbor.[/yellow]"
+            )
 
         if AgentType.FAKE in agent_types:
             console.print("[red]The fake harness has no Harbor adapter. Choose opencode, claude-code, or codex.[/red]")
@@ -2014,6 +2019,13 @@ def grade(
         recorded_key = Path(str(recorded_grader["key_file"]))
         if recorded_key.is_file():
             grader_key_file = recorded_key
+        else:
+            console.print(
+                f"[yellow]Warning: recorded grader key file {recorded_key} is not readable here; "
+                "falling back to environment keys.[/yellow]"
+            )
+    suite_meta = meta
+    last_run_backend: str | None = None
 
     grader = _grader_settings(
         grader_model=grader_model,
@@ -2054,14 +2066,18 @@ def grade(
 
             provided = json.loads(evals.read_text(encoding="utf-8"))
             for case_data in provided.get("evals", []):
-                case_obj = EvalCase(**case_data)
-                combined: dict[str, Path] = {}
-                combined.update(build_fixture_file_map(evals.parent, list(case_obj.files)))
-                combined.update(build_fixture_file_map(evals.parent, list(case_obj.uncommitted_files)))
-                expected_case_fingerprints[str(case_obj.id)] = (
-                    eval_case_hash(case_obj),
-                    _fixture_hashes(combined),
-                )
+                try:
+                    case_obj = EvalCase(**case_data)
+                    combined: dict[str, Path] = {}
+                    combined.update(build_fixture_file_map(evals.parent, list(case_obj.files)))
+                    combined.update(build_fixture_file_map(evals.parent, list(case_obj.uncommitted_files)))
+                    expected_case_fingerprints[str(case_obj.id)] = (
+                        eval_case_hash(case_obj),
+                        _fixture_hashes(combined),
+                    )
+                except (OSError, ValueError, json.JSONDecodeError) as e:
+                    console.print(f"[yellow]Warning: could not fingerprint one eval case: {e}[/yellow]")
+                    continue
         except (OSError, ValueError, json.JSONDecodeError) as e:
             console.print(f"[yellow]Warning: could not fingerprint --evals {evals}: {e}[/yellow]")
 
@@ -2075,10 +2091,17 @@ def grade(
             if snapshot_manifest.get("eval_case_hash") != expected_hash:
                 warnings.append("eval case hash mismatch")
             recorded_fixtures = snapshot_manifest.get("fixture_hashes") or {}
-            for rel, digest in expected_fixtures.items():
-                if rel in recorded_fixtures and recorded_fixtures[rel] != digest:
-                    warnings.append(f"fixture {rel!r} hash mismatch")
-                    break
+            expected_keys = set(expected_fixtures)
+            recorded_keys = set(recorded_fixtures)
+            if recorded_keys != expected_keys:
+                added = sorted(expected_keys - recorded_keys)
+                removed = sorted(recorded_keys - expected_keys)
+                warnings.append(f"fixture set differs (added since run: {added}; removed since run: {removed})")
+            else:
+                for rel, digest in expected_fixtures.items():
+                    if recorded_fixtures[rel] != digest:
+                        warnings.append(f"fixture {rel!r} hash mismatch")
+                        break
         return warnings
 
     # Recorded budget for synthetic budget verdicts (from summary.json).
@@ -2106,6 +2129,7 @@ def grade(
         except (OSError, json.JSONDecodeError, ValueError):
             recorded_budget = None
 
+    fingerprint_warned_cases: set[str] = set()
     updated = 0
     for eval_dir in sorted(workspace.glob("eval-*")):
         eval_id = _eval_id_for_dir(eval_dir)
@@ -2130,9 +2154,10 @@ def grade(
                 meta_path = config_dir / "run_meta.json"
                 if meta_path.exists():
                     try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        run_backend = meta.get("backend")
-                        candidate = meta.get("workspace_path")
+                        run_meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+                        run_backend = run_meta_data.get("backend") or suite_meta.get("backend")
+                        last_run_backend = run_backend
+                        candidate = run_meta_data.get("workspace_path")
                         if candidate and Path(candidate).is_dir():
                             workspace_path = Path(candidate)
                     except (OSError, json.JSONDecodeError):
@@ -2141,16 +2166,31 @@ def grade(
                 grading_path = config_dir / "grading.json"
                 original_data = None
                 if grading_path.exists():
+                    original_path = config_dir / "grading.original.json"
                     try:
                         original_data = json.loads(grading_path.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError):
                         original_data = None
-                    original_path = config_dir / "grading.original.json"
+                        # Preserve even a corrupt original byte-for-byte.
+                        if not original_path.exists():
+                            try:
+                                original_path.write_bytes(grading_path.read_bytes())
+                            except OSError:
+                                pass
                     if original_data is not None and not original_path.exists():
                         original_path.write_text(json.dumps(original_data, indent=2), encoding="utf-8")
+                # Diff baseline is the preserved original when present.
+                diff_baseline = original_data
+                preserved_original = config_dir / "grading.original.json"
+                if preserved_original.exists():
+                    try:
+                        diff_baseline = json.loads(preserved_original.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        pass
 
                 snapshot = load_snapshot(config_dir)
-                if snapshot is not None:
+                if snapshot is not None and eval_id not in fingerprint_warned_cases:
+                    fingerprint_warned_cases.add(eval_id)
                     for warning in _fingerprint_warnings(snapshot["manifest"], eval_id):
                         console.print(f"  [yellow]Fingerprint warning ({eval_id}): {warning}[/yellow]")
 
@@ -2184,18 +2224,20 @@ def grade(
                 # only LLM-routed assertions were re-judged above.
                 if run_backend == "harbor" and original_data:
                     recorded = {
-                        str(r.get("text")): r
+                        (str(r.get("method")), str(r.get("text"))): r
                         for r in original_data.get("assertion_results", [])
                         if r.get("method") != "llm"
                     }
                     preserved = []
                     for result in grading.assertion_results:
-                        original = recorded.get(result.text)
+                        original = recorded.get((result.method, result.text))
+                        carried = None
                         if original is not None and result.method != "llm":
-                            carried = AssertionResult(**{**original, "evidence_source": "carried"})
-                            preserved.append(carried)
-                        else:
-                            preserved.append(result)
+                            try:
+                                carried = AssertionResult(**{**original, "evidence_source": "carried"})
+                            except (TypeError, ValueError):
+                                carried = None
+                        preserved.append(carried if carried is not None else result)
                     grading = GradingResult(
                         assertion_results=preserved,
                         summary=summarize_assertion_results(preserved),
@@ -2244,6 +2286,29 @@ def grade(
                                     summary=summarize_assertion_results(all_results),
                                 )
 
+                # Synthetic verdicts that could not be recomputed (e.g.
+                # Harbor contract verdicts with no recorded state files)
+                # are carried from the original grading rather than dropped.
+                if original_data:
+                    seen_synthetic = {(r.method, r.text) for r in grading.assertion_results}
+                    carried_synthetics = list(grading.assertion_results)
+                    for original in original_data.get("assertion_results", []):
+                        if original.get("method") not in {"side-effect-contract", "budget"}:
+                            continue
+                        key = (str(original.get("method")), str(original.get("text")))
+                        if key in seen_synthetic:
+                            continue
+                        seen_synthetic.add(key)
+                        try:
+                            carried_synthetics.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                        except (TypeError, ValueError):
+                            continue
+                    if len(carried_synthetics) != len(grading.assertion_results):
+                        grading = GradingResult(
+                            assertion_results=carried_synthetics,
+                            summary=summarize_assertion_results(carried_synthetics),
+                        )
+
                 # Hook verdicts are carried forward, tagged, never re-run
                 # or invented (dedupe by method+text).
                 if original_data:
@@ -2256,22 +2321,38 @@ def grade(
                         if key in seen:
                             continue
                         seen.add(key)
-                        carried_results.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                        try:
+                            carried_results.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                        except (TypeError, ValueError):
+                            continue
                     if len(carried_results) != len(grading.assertion_results):
                         grading = GradingResult(
                             assertion_results=carried_results,
                             summary=summarize_assertion_results(carried_results),
                         )
 
-                if original_data:
-                    original_by_text = {
-                        str(r.get("text")): bool(r.get("passed")) for r in original_data.get("assertion_results", [])
+                if diff_baseline:
+
+                    def _status_of(entry: dict) -> str:
+                        if entry.get("skipped"):
+                            return "skipped"
+                        return "passed" if entry.get("passed") else "failed"
+
+                    def _result_status(result: AssertionResult) -> str:
+                        if result.skipped:
+                            return "skipped"
+                        return "passed" if result.passed else "failed"
+
+                    original_by_key = {
+                        (str(r.get("method")), str(r.get("text"))): _status_of(r)
+                        for r in diff_baseline.get("assertion_results", [])
                     }
                     for result in grading.assertion_results:
-                        if result.text in original_by_text and original_by_text[result.text] != result.passed:
+                        key = (result.method, result.text)
+                        if key in original_by_key and original_by_key[key] != _result_status(result):
                             console.print(
-                                f"    [yellow]changed: {result.text!r} "
-                                f"{original_by_text[result.text]} -> {result.passed} "
+                                f"    [yellow]changed: {markup_escape(result.text)!r} "
+                                f"{original_by_key[key]} -> {_result_status(result)} "
                                 f"({result.evidence_source})[/yellow]"
                             )
 
@@ -2298,7 +2379,7 @@ def grade(
             agent_types,
             with_baseline=any(not r.get("with_skill", True) for r in results.values()),
             grader_model=grader["model"] or None,
-            backend=meta.get("backend") if isinstance(meta.get("backend"), str) else None,
+            backend=(suite_meta.get("backend") if isinstance(suite_meta.get("backend"), str) else last_run_backend),
             agent_models=recorded_models or None,
         )
         with open(workspace / "benchmark.json", "w", encoding="utf-8") as f:
