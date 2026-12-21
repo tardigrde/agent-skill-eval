@@ -41,7 +41,15 @@ from agent_skill_eval.harbor.remote import (
 )
 from agent_skill_eval.harnesses import _rate
 from agent_skill_eval.hooks import apply_post_grade_hooks
-from agent_skill_eval.models import AssertionResult, BudgetConfig, GitStateSnapshot, GradingResult, RunMeta, TimingData
+from agent_skill_eval.models import (
+    AssertionResult,
+    BudgetConfig,
+    GitStateSnapshot,
+    GradingResult,
+    RunMeta,
+    SideEffectLevel,
+    TimingData,
+)
 from agent_skill_eval.redaction import credential_values, redact_text
 
 HARBOR_AGENT_MAP = {
@@ -504,6 +512,10 @@ def import_job(
             extra_allowed_prefixes=("/logs/agent/", "/runtime/skills/", "/root/.harbor/", "/root/.nvm/"),
         )
         tags = list(case.get("tags") or ["correctness"])
+        raw_level = str(case.get("side_effect_level") or "local-only")
+        side_effect_level: SideEffectLevel = (
+            raw_level if raw_level in ("static", "local-only", "live-safe", "live-external") else "local-only"  # type: ignore[assignment]
+        )
         meta = RunMeta(
             eval_id=case.get("case_id", case_id),
             agent=agent,
@@ -511,7 +523,7 @@ def import_job(
             iteration=iteration,
             skill_name=manifest.skill_name,
             skill_hash=manifest.skill_hash,
-            side_effect_level=str(case.get("side_effect_level") or "local-only"),
+            side_effect_level=side_effect_level,
             source_repo=None,
             run_id=run_id or job_dir.name,
             run_index=run_index,

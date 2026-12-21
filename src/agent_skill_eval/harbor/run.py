@@ -14,7 +14,7 @@ import yaml
 
 from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
-from agent_skill_eval.graders import resolve_grader_api, validate_base_url
+from agent_skill_eval.graders import LLMGrader, resolve_grader_api, validate_base_url
 from agent_skill_eval.harbor import require_harbor
 from agent_skill_eval.harbor.export import export_suite
 from agent_skill_eval.harbor.importer import import_job
@@ -455,8 +455,6 @@ def run_harbor(options: HarborRunOptions) -> Path:
 def _make_grader(options: HarborRunOptions):
     if not options.grader_model:
         return None
-    from agent_skill_eval.graders import LLMGrader
-
     if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api, options.grader_base_url):
         return None
     return LLMGrader(

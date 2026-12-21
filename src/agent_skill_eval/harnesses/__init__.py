@@ -12,7 +12,9 @@ from typing import Optional
 
 from agent_skill_eval.atomic import write_text_atomic
 from agent_skill_eval.git_state import safe_git_env
+from agent_skill_eval.graders import validate_base_url
 from agent_skill_eval.models import AgentType, TimingData
+from agent_skill_eval.openrouter import reconcile_claude_cost
 
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_RETRIES = 1
@@ -107,19 +109,21 @@ def detect_skill_invocation(
                 continue
             if not isinstance(event, dict):
                 continue
-            part = event.get("part") if isinstance(event.get("part"), dict) else {}
+            raw_part = event.get("part")
+            part: dict = raw_part if isinstance(raw_part, dict) else {}
             if event.get("type") not in {"tool_use", "tool"} and part.get("type") not in {"tool", "tool_use"}:
                 continue
             saw_tool_event = True
-            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            raw_state = part.get("state")
+            state: dict = raw_state if isinstance(raw_state, dict) else {}
             if str(state.get("status", "")).lower() in {"error", "failed"} or state.get("error"):
                 # A failed call (for example "Unable to load skill pdf" in the
                 # no-skill arm) did not load anything.
                 continue
             tool = str(part.get("tool") or part.get("tool_name") or part.get("name") or event.get("tool") or "")
             tool_input = part.get("input", event.get("input"))
-            if tool_input is None and isinstance(part.get("state"), dict):
-                tool_input = part["state"].get("input")
+            if tool_input is None and state:
+                tool_input = state.get("input")
             strings = _iter_strings(tool_input)
             if tool.lower() == "skill":
                 if not strings or any(skill_name.lower() in text.lower() for text in strings):
@@ -138,7 +142,8 @@ def detect_skill_invocation(
                 continue
             if not isinstance(event, dict):
                 continue
-            item = event.get("item") if isinstance(event.get("item"), dict) else {}
+            raw_item = event.get("item")
+            item: dict = raw_item if isinstance(raw_item, dict) else {}
             for obj in (event, item):
                 if obj.get("type") == "command_execution":
                     command = str(obj.get("command") or "")
@@ -172,8 +177,10 @@ def detect_skill_invocation(
             etype = event.get("type")
             if etype in {"system", "assistant", "user", "result"}:
                 saw_stream_events = True
-            message = event.get("message") if isinstance(event.get("message"), dict) else {}
-            content = message.get("content") if isinstance(message.get("content"), list) else []
+            raw_message = event.get("message")
+            message: dict = raw_message if isinstance(raw_message, dict) else {}
+            raw_content = message.get("content")
+            content: list = raw_content if isinstance(raw_content, list) else []
             for block in content:
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
@@ -225,8 +232,6 @@ class AgentHarness(ABC):
         if isinstance(base_url, str):
             base_url = base_url.strip() or None
         if base_url:
-            from agent_skill_eval.graders import validate_base_url
-
             validate_base_url(base_url, allow_insecure=allow_insecure_base_url, what="harness base URL")
         self.workspace = workspace
         self.model = model
@@ -234,8 +239,6 @@ class AgentHarness(ABC):
         # An inherited env URL for this harness is just as credential-bearing
         # as the explicit parameter; validate the effective value too.
         if self.base_url_env and not base_url:
-            from agent_skill_eval.graders import validate_base_url
-
             inherited = os.environ.get(self.base_url_env)
             if inherited:
                 validate_base_url(
@@ -561,8 +564,10 @@ class ClaudeCodeHarness(AgentHarness):
             etype = event.get("type")
 
             if etype == "assistant":
-                message = event.get("message") if isinstance(event.get("message"), dict) else {}
-                content = message.get("content") if isinstance(message.get("content"), list) else []
+                raw_msg = event.get("message")
+                message = raw_msg if isinstance(raw_msg, dict) else {}
+                raw_cnt = message.get("content")
+                content = raw_cnt if isinstance(raw_cnt, list) else []
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "text":
                         text = str(block.get("text") or "")
@@ -616,8 +621,6 @@ class ClaudeCodeHarness(AgentHarness):
         if "openrouter" not in base.lower():
             super().finalize_timing(timing)
             return
-
-        from agent_skill_eval.openrouter import reconcile_claude_cost
 
         reconciled = reconcile_claude_cost(timing, self.model)
         if reconciled is None:

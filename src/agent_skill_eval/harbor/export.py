@@ -122,24 +122,21 @@ def _copy_verifier_files(tests_dir: Path, verifier_map: dict[str, Path]) -> bool
 
 
 def _copy_grader(task_tests_dir: Path) -> None:
+    """Copy the full agent_skill_eval package tree into the verifier tests dir.
+
+    Copying the whole package (excluding bytecode caches) keeps the verifier
+    in sync with modular submodules (graders/*, infra/*, backends/*, etc.)
+    instead of maintaining a brittle hardcoded file list.
+    """
     package_root = Path(__file__).resolve().parents[1]
-    files = [
-        "__init__.py",
-        "models.py",
-        "git_state.py",
-        "graders/__init__.py",
-        "harbor/__init__.py",
-        "harbor/baseline.py",
-        "harbor/models.py",
-        "harbor/verifier.py",
-    ]
-    for relative in files:
-        source = package_root / relative
-        if not source.is_file():
-            raise FileNotFoundError(f"Verifier dependency is missing: {source}")
-        destination = task_tests_dir / "agent_skill_eval" / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+    destination = task_tests_dir / "agent_skill_eval"
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(
+        package_root,
+        destination,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".mypy_cache"),
+    )
 
 
 def _task_variants(case: EvalCase, task_base: str) -> list[tuple[str, str, bool]]:
@@ -271,7 +268,7 @@ def export_suite(
                     task_name=task_name,
                     workdir=workdir,
                     deferred=deferred,
-                    tags=tags,
+                    tags=list(tags),
                     skill_name=skill_name,
                     skill_frontmatter_name=frontmatter_name,
                 ),
@@ -284,7 +281,7 @@ def export_suite(
             manifest.tasks[task_name] = str(case.id)
             manifest.task_arms[task_name] = arm
 
-        manifest.cases.append(render_harbor_case(case, task_names, "both", tags))
+        manifest.cases.append(render_harbor_case(case, task_names, "both", list(tags)))
 
     _write(out_dir / "manifest.json", render_manifest_json(manifest))
     return manifest

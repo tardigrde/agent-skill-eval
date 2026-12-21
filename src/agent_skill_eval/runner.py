@@ -13,7 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from rich.console import Console
 from rich.markup import escape
@@ -51,6 +51,7 @@ from agent_skill_eval.models import (
     DeltaStats,
     EvalCase,
     EvalSuite,
+    GitStateSnapshot,
     GradingResult,
     PairedAgentStats,
     PairedCaseStats,
@@ -619,9 +620,12 @@ class EvalRunner:
                 if str(ws) not in workspaces:
                     workspaces.append(str(ws))
 
+        provider_lit: Literal["github", "gitlab"] | None = (
+            "github" if provider == "github" else ("gitlab" if provider == "gitlab" else None)
+        )
         return CleanupManifest(
             source_repo=self.source_repo,
-            source_repo_provider=provider,
+            source_repo_provider=provider_lit,
             source_repo_project=repo_project_path(self.source_repo),
             source_repo_slug=github_repo_slug(self.source_repo),
             remote_branches=all_branches,
@@ -745,8 +749,6 @@ class EvalRunner:
         post_path = config_dir / "outputs" / "post_state.json"
         if pre_path.is_file() and post_path.is_file():
             try:
-                from agent_skill_eval.models import GitStateSnapshot
-
                 cleanup_entry = self._build_cleanup_entry(
                     GitStateSnapshot(**json.loads(pre_path.read_text(encoding="utf-8"))),
                     GitStateSnapshot(**json.loads(post_path.read_text(encoding="utf-8"))),
@@ -1347,10 +1349,13 @@ class EvalRunner:
             new_pr_numbers.append(number)
 
         provider = repo_provider(self.source_repo)
+        provider_lit: Literal["github", "gitlab"] | None = (
+            "github" if provider == "github" else ("gitlab" if provider == "gitlab" else None)
+        )
 
         return CleanupManifest(
             source_repo=self.source_repo,
-            source_repo_provider=provider,
+            source_repo_provider=provider_lit,
             source_repo_project=repo_project_path(self.source_repo),
             source_repo_slug=github_repo_slug(self.source_repo),
             remote_branches=new_remote_branches,

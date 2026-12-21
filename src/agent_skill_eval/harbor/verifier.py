@@ -18,6 +18,7 @@ from agent_skill_eval.git_state import capture_git_state, safe_git_env, state_di
 from agent_skill_eval.graders import (
     DeterministicGrader,
     assertion_text,
+    classify_assertion,
     resolve_assertion_id,
     summarize_assertion_results,
 )
@@ -390,8 +391,6 @@ def grade(case: dict[str, Any], baseline: HarborBaseline) -> tuple[list[Assertio
 
 
 def _route_names(assertion: str) -> set[str]:
-    from agent_skill_eval.graders import classify_assertion
-
     return {classify_assertion(assertion)}
 
 

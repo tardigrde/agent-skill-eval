@@ -16,6 +16,8 @@ import os
 import re
 from pathlib import Path
 
+from agent_skill_eval.atomic import write_text_atomic
+
 REDACTED = "***REDACTED***"
 MIN_SECRET_LENGTH = 12
 
@@ -94,8 +96,6 @@ def redact_file(path: Path, values: list[str]) -> int:
     redacted, count = redact_text(text, values)
     if count:
         try:
-            from agent_skill_eval.atomic import write_text_atomic
-
             write_text_atomic(path, redacted)
         except OSError:
             return 0

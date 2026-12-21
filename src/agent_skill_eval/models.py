@@ -77,6 +77,10 @@ class SideEffectContract(BaseModel):
     allow_worktree_changes: bool = True
 
 
+def _default_tags() -> list[AssertionTag]:
+    return ["correctness"]
+
+
 class EvalCase(BaseModel):
     id: int | str
     prompt: str
@@ -102,7 +106,7 @@ class EvalCase(BaseModel):
     # output is right; ``skill_effect`` asks whether the skill changed the
     # outcome; ``judge`` marks rubric-only cases. Tags are additive, so an
     # existing suite without tags keeps the old behaviour.
-    tags: list[AssertionTag] = Field(default_factory=lambda: ["correctness"])
+    tags: list[AssertionTag] = Field(default_factory=_default_tags)
 
     @model_validator(mode="after")
     def validate_contradiction(self) -> EvalCase:
