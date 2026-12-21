@@ -939,7 +939,7 @@ def build_judge_context(
             if not git_status:
                 try:
                     st = subprocess.run(
-                        ["git", "status", "--porcelain"],
+                        ["git", "-c", f"core.attributesFile={os.devnull}", "status", "--porcelain"],
                         cwd=ws,
                         capture_output=True,
                         text=True,
@@ -952,9 +952,16 @@ def build_judge_context(
                 except (subprocess.SubprocessError, OSError):
                     pass
             try:
-                diff_cmd = ["git", "diff", "HEAD"]
-                if resolved_pre and resolved_pre.head_sha:
-                    diff_cmd = ["git", "diff", resolved_pre.head_sha]
+                diff_base = resolved_pre.head_sha if (resolved_pre and resolved_pre.head_sha) else "HEAD"
+                diff_cmd = [
+                    "git",
+                    "-c",
+                    f"core.attributesFile={os.devnull}",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    diff_base,
+                ]
                 dp = subprocess.run(
                     diff_cmd,
                     cwd=ws,

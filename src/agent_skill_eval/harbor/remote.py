@@ -112,7 +112,13 @@ def attribute_remote_changes(
     attributed when its head branch is attributed.
     """
     new_branches = sorted(set(post.remote_branches) - set(pre.remote_branches))
-    mine = [branch for branch in new_branches if branch and branch in evidence_text]
+    updated_branches = sorted(
+        branch
+        for branch, sha in post.remote_branch_heads.items()
+        if branch in pre.remote_branch_heads and pre.remote_branch_heads[branch] != sha
+    )
+    changed_branches = sorted(set(new_branches) | set(updated_branches))
+    mine = [branch for branch in changed_branches if branch and branch in evidence_text]
     pre_numbers = {pr.get("number") for pr in pre.open_prs}
     new_prs = [
         pr
@@ -121,9 +127,10 @@ def attribute_remote_changes(
     ]
     return {
         "branches": mine,
+        "updated_branches": [branch for branch in updated_branches if branch in mine],
         "heads": {branch: post.remote_branch_heads.get(branch, "") for branch in mine},
         "prs": new_prs,
-        "unattributed_branches": [branch for branch in new_branches if branch not in mine],
+        "unattributed_branches": [branch for branch in changed_branches if branch not in mine],
     }
 
 

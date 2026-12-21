@@ -31,7 +31,7 @@ This installs `agent-skill-eval` and the short alias `ase`. You can also run it 
 
 You also need the agent CLIs you want to test (`claude`, `codex`, `opencode`), installed and authenticated. For LLM-judge grading you need an `OPENROUTER_API_KEY` or `OPENAI_API_KEY` — or a Responses API key (`RESPONSES_API_*`), see [Grading](docs/grading.md).
 
-The native runner needs Python 3.11+. Harbor needs Python 3.12+ and Docker. On Python 3.11 the `harbor` extra installs nothing, and `--backend harbor` reports a clear error.
+Python 3.12+ is required. The Harbor backend (`--backend harbor`, included via `agent-skill-eval[harbor]`) also requires Docker.
 
 ## Run your first eval
 

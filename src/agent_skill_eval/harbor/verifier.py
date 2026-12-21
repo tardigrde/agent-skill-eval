@@ -219,11 +219,14 @@ def _side_effect_contract(
             problems.append("worktree changes are not allowed")
             evidence.extend(violations)
         # A new symlink is deliberately skipped by the hash walk. Git still
-        # reports it as untracked, so use the status snapshot as well.
-        if post is not None and post.status_porcelain:
+        # reports it as untracked, so diff post status against pre status
+        # (pre-seeded uncommitted_files whose hashes still match are allowed).
+        pre_status = set(pre.status_porcelain) if pre is not None else set()
+        new_status = [line for line in (post.status_porcelain if post is not None else []) if line not in pre_status]
+        if new_status:
             if "worktree changes are not allowed" not in problems:
                 problems.append("worktree changes are not allowed")
-            evidence.extend(post.status_porcelain[:20])
+            evidence.extend(new_status[:20])
     if not baseline_trusted:
         problems.append("baseline commit tree does not match tests/baseline.json")
 

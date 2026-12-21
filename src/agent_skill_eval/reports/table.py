@@ -11,12 +11,14 @@ from rich.table import Table
 
 from agent_skill_eval.harnesses import strip_terminal_escapes
 from agent_skill_eval.reports.metrics import (
+    PAIRED_COMPARISON_COLUMNS,
     REPORT_COLUMNS,
     _analysis_lines,
     _benchmark_deltas,
     _benchmark_rows,
     _delta_line,
     _format_pass_rate,
+    _paired_comparison_tables,
     _paired_delta_suffix,
 )
 from agent_skill_eval.summary import leaf_config_dirs as _leaf_config_dirs
@@ -34,8 +36,17 @@ def _print_table_report(iter_name: str, benchmark: dict, summary: dict) -> None:
         for agent, delta in deltas.items():
             console.print(f"  {agent}: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}")
 
+    for agent, paired_rows in _paired_comparison_tables(benchmark, summary):
+        ptable = Table(title=f"Paired Comparison — {agent} (with_skill vs without_skill)")
+        pstyles = ["cyan", "green", "yellow", "magenta"]
+        for column, style in zip(PAIRED_COMPARISON_COLUMNS, pstyles):
+            ptable.add_column(column, style=style)
+        for prow in paired_rows:
+            ptable.add_row(*prow)
+        console.print(ptable)
+
     table = Table(title="Results Summary")
-    styles = ["cyan", "green", "magenta", "yellow", "blue", "white"]
+    styles = ["cyan", "green", "magenta", "yellow", "blue", "white", "bright_cyan"]
     for column, style in zip(REPORT_COLUMNS, styles):
         table.add_column(column, style=style)
     for row in _benchmark_rows(benchmark):

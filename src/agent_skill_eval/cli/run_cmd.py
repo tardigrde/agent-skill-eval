@@ -36,6 +36,7 @@ from agent_skill_eval.cli.common import (
     _resolve_cli_profile,
     _validate_codex_sandbox,
 )
+from agent_skill_eval.config import resolve_profile_opencode_endpoint
 from agent_skill_eval.discovery import _discover_eval_suites, _discover_skills, _skill_eval_pairs
 from agent_skill_eval.graders import LLMGrader
 from agent_skill_eval.harbor.export import export_suite
@@ -890,6 +891,10 @@ def run_all(
     aggregate = {
         "schema_version": 1,
         "backend": backend,
+        "harbor_base_image": base_image if backend == "harbor" else None,
+        "harbor_workdir": workdir if backend == "harbor" else None,
+        "harbor_bin": harbor_bin if backend == "harbor" else None,
+        "harbor_jobs_dir": str(jobs_dir) if (backend == "harbor" and jobs_dir) else None,
         "root": str(root),
         "iteration": iteration,
         "side_effect_levels": side_effect_levels,
@@ -1087,8 +1092,13 @@ def run_all(
         }
         if summary:
             runs_failed_grading = int(summary.get("runs_failed_grading") or 0)
+            run_errors_count = len(summary.get("errors") or [])
             base["runs_failed_grading"] = runs_failed_grading
-            if runs_failed_grading:
+            if run_errors_count:
+                base["failures"] = 1
+                suite_entry["status"] = "failed"
+                console.print(f"[red]{pair['skill']}: {run_errors_count} run(s) errored during execution[/red]")
+            elif runs_failed_grading:
                 base["suites_failed_grading"] = 1
                 suite_entry["status"] = "failed_assertions"
                 console.print(f"[yellow]{pair['skill']}: {runs_failed_grading} run(s) had failed assertions[/yellow]")
@@ -1096,7 +1106,7 @@ def run_all(
                 "planned_cases": len(summary.get("eval_ids") or []),
                 "runs_completed": summary.get("runs_completed", 0),
                 "runs_failed_grading": runs_failed_grading,
-                "errors": len(summary.get("errors") or []),
+                "errors": run_errors_count,
                 "skipped_runs": len(summary.get("skipped_runs") or []),
                 "duration_seconds": summary.get("duration_seconds", 0),
                 "tokens": summary.get("tokens") or {},
@@ -1348,13 +1358,11 @@ def trigger_eval(
             and resolved_profile.grader_source == "opencode"
             and agent_type == AgentType.OPENCODE
         ):
-            grader_info = _grader_settings(
-                grader_model="",
-                grader_base_url=None,
-                grader_key_file=None,
-                profile=resolved_profile,
-            )
-            ep = grader_info.get("opencode_endpoint")
+            try:
+                ep = resolve_profile_opencode_endpoint(resolved_profile)
+            except (FileNotFoundError, ValueError) as e:
+                console.print(f"[red]{e}[/red]")
+                raise typer.Exit(1)
             if ep is not None:
                 effective_model = ep.full_model
         if effective_base_url is None and resolved_profile.harness_base_url:
@@ -1385,6 +1393,13 @@ def trigger_eval(
     console.print(f"[green]Wrote {out / 'trigger-eval.json'} and {out / 'trigger-eval.md'}[/green]")
 
     failed_gate = False
+    has_gate = min_precision is not None or min_recall is not None
+    if has_gate and (m["errors"] > 0 or m["unknown"] > 0):
+        console.print(
+            f"[red]Trigger gate failed: {m['errors']} error(s) and {m['unknown']} unknown trigger(s) "
+            f"out of {m['total']} case(s)[/red]"
+        )
+        failed_gate = True
     if min_precision is not None and (m["precision"] is None or m["precision"] < min_precision):
         console.print(f"[red]Precision {m['precision']} below --min-precision {min_precision}[/red]")
         failed_gate = True

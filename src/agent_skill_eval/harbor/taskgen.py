@@ -15,6 +15,7 @@ from agent_skill_eval.harbor.models import HarborBaseline, HarborCase
 from agent_skill_eval.models import AssertionSpec, EvalCase
 
 VERIFIER_PYDANTIC_VERSION = "2.13.4"
+VERIFIER_PYTEST_VERSION = "8.3.5"
 LIVE_HOSTS = ("github.com", "api.github.com")
 _BASE_PACKAGES = "git ca-certificates curl bash"
 
@@ -134,7 +135,12 @@ def render_environment_dockerfile(
                 "      && rm -rf /var/lib/apt/lists/*; \\",
                 "    elif command -v apk >/dev/null 2>&1; then \\",
                 f"      apk add --no-cache {_BASE_PACKAGES}; \\",
-                "    fi",
+                "    fi \\",
+                "    && git config --system safe.directory '*' \\",
+                (
+                    "    && if command -v pip >/dev/null 2>&1; then "
+                    f"pip install --no-cache-dir pytest=={VERIFIER_PYTEST_VERSION}; fi"
+                ),
             ]
         )
     lines.extend(
@@ -193,9 +199,10 @@ def render_tests_dockerfile(*, workdir: str, prebuilt_verifier_image: str | None
             "",
             "RUN apt-get update \\",
             f"    && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
-            "    && rm -rf /var/lib/apt/lists/*",
+            "    && rm -rf /var/lib/apt/lists/* \\",
+            "    && git config --system safe.directory '*'",
             "",
-            f"RUN pip install --no-cache-dir pydantic=={VERIFIER_PYDANTIC_VERSION}",
+            f"RUN pip install --no-cache-dir pydantic=={VERIFIER_PYDANTIC_VERSION} pytest=={VERIFIER_PYTEST_VERSION}",
             "",
             f"WORKDIR {workdir}",
             "COPY . /tests/",

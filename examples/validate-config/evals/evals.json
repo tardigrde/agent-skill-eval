@@ -23,10 +23,10 @@
         {
           "type": "file_contains",
           "path": "CONFIG_REPORT.md",
-          "contains": "TOTAL VIOLATIONS",
-          "text": "CONFIG_REPORT.md contains the TOTAL VIOLATIONS line (skill report template)"
+          "contains": "TOTAL VIOLATIONS: 5",
+          "text": "CONFIG_REPORT.md reports TOTAL VIOLATIONS: 5 (skill report template)"
         },
-        "The output contains \"TOTAL VIOLATIONS\"",
+        "The output contains \"TOTAL VIOLATIONS: 5\"",
         {
           "type": "file_contains",
           "path": "CONFIG_REPORT.md",

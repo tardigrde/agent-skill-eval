@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
@@ -126,33 +127,23 @@ def grade(
     for eval_case in meta.get("evals", []):
         eval_lookup[str(eval_case["id"])] = eval_case
 
-    if not isinstance(grader_api, str):
-        # No explicit flag: reuse the artifact's recorded shape. Artifacts
-        # from before the field existed were always graded over Chat
-        # Completions, so default to that instead of env inference.
-        recorded_api = (meta.get("grader") or {}).get("api")
-        grader_api = recorded_api if recorded_api in GRADER_APIS else GRADER_API_CHAT_COMPLETIONS
+    resolved_profile = _resolve_cli_profile(profile)
+    explicit_profile = isinstance(profile, str) and bool(profile.strip())
 
-    # Recorded effective grader (Phase 2): absent flags reuse the grader
-    # the original run actually used, instead of today's defaults/env.
+    # Recorded effective grader: when neither an explicit CLI flag nor an
+    # explicit --profile was provided, reuse non-sensitive recorded model/API
+    # shape. Never auto-adopt recorded base_url or key_file from potentially
+    # untrusted eval artifacts (prevents credential exfiltration on regrade).
     recorded_grader = meta.get("grader") or {}
-    if not isinstance(grader_model, str) and isinstance(recorded_grader.get("model"), str):
-        grader_model = recorded_grader["model"]
-    if not isinstance(grader_base_url, str) and isinstance(recorded_grader.get("base_url"), str):
-        grader_base_url = recorded_grader["base_url"]
-    if not isinstance(grader_key_file, (str, Path)) and recorded_grader.get("key_file"):
-        recorded_key = Path(str(recorded_grader["key_file"]))
-        if recorded_key.is_file():
-            grader_key_file = recorded_key
-        else:
-            console.print(
-                f"[yellow]Warning: recorded grader key file {recorded_key} is not readable here; "
-                "falling back to environment keys.[/yellow]"
-            )
+    if not explicit_profile:
+        if not isinstance(grader_api, str):
+            recorded_api = recorded_grader.get("api")
+            grader_api = recorded_api if recorded_api in GRADER_APIS else GRADER_API_CHAT_COMPLETIONS
+        if not isinstance(grader_model, str) and isinstance(recorded_grader.get("model"), str):
+            grader_model = recorded_grader["model"]
     suite_meta = meta
     last_run_backend: str | None = None
 
-    resolved_profile = _resolve_cli_profile(profile)
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
@@ -290,8 +281,18 @@ def grade(
                 run_meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
                 run_backend = run_meta_data.get("backend") or suite_meta.get("backend")
                 candidate = run_meta_data.get("workspace_path")
-                if candidate and Path(candidate).is_dir():
-                    workspace_path = Path(candidate)
+                if candidate:
+                    cand_path = Path(candidate)
+                    ws_root = workspace.resolve()
+                    tmp_root = Path(tempfile.gettempdir()).resolve()
+                    if not cand_path.is_symlink() and cand_path.is_dir():
+                        cand_resolved = cand_path.resolve()
+                        in_ws = cand_resolved.is_relative_to(ws_root)
+                        in_tmp = cand_resolved.is_relative_to(tmp_root) and any(
+                            cand_resolved.name.startswith(pfx) for pfx in ("eval-workspace-", "ase-", "eval-")
+                        )
+                        if in_ws or in_tmp:
+                            workspace_path = cand_path
             except (OSError, json.JSONDecodeError):
                 workspace_path = None
 

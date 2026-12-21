@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import tempfile
 import threading
@@ -24,6 +25,7 @@ class WorkspaceManager:
         self.base_dir = base_dir or Path(tempfile.gettempdir())
         self.source_repo = source_repo
         self.workspaces: list[Path] = []
+        self._bare_remotes: dict[Path, Path] = {}
         self._mirror_lock = threading.Lock()
         self._mirror_path: Path | None = None
 
@@ -34,10 +36,13 @@ class WorkspaceManager:
         *,
         local_remote: bool = False,
     ) -> Path:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name)).strip("._-")[:80] or "ws"
         # Unique suffix per call: parallel suites (and parallel processes
         # sharing a base dir) must never share a workspace path, or their
         # rmtree/mkdir/git-init steps race each other.
-        workspace = self.base_dir / f"agent-skill-eval-{name}-{uuid.uuid4().hex[:8]}"
+        workspace = self.base_dir / f"agent-skill-eval-{safe_name}-{uuid.uuid4().hex[:8]}"
+        if not workspace.resolve(strict=False).is_relative_to(self.base_dir.resolve(strict=False)):
+            raise ValueError(f"Workspace path escapes base_dir: {workspace}")
         if workspace.exists():
             shutil.rmtree(workspace)
 
@@ -59,7 +64,9 @@ class WorkspaceManager:
         else:
             self._commit_all(workspace, "Initial commit", allow_empty=True)
 
-        if local_remote and not self.source_repo:
+        if local_remote:
+            # Always isolate origin to a local bare remote when local_remote=True,
+            # even if --source-repo was given, so local-only suites never push upstream.
             self._attach_local_bare_remote(workspace)
 
         self.workspaces.append(workspace)
@@ -79,8 +86,25 @@ class WorkspaceManager:
             check=True,
             env=env,
         )
+        has_origin = (
+            run_cmd(
+                ["git", "remote", "get-url", "origin"],
+                cwd=workspace,
+                timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            ).returncode
+            == 0
+        )
+        remote_cmd = (
+            ["git", "remote", "set-url", "origin", str(bare_remote)]
+            if has_origin
+            else ["git", "remote", "add", "origin", str(bare_remote)]
+        )
         run_cmd(
-            ["git", "remote", "add", "origin", str(bare_remote)],
+            remote_cmd,
             cwd=workspace,
             timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
@@ -97,6 +121,7 @@ class WorkspaceManager:
             check=True,
             env=env,
         )
+        self._bare_remotes[workspace] = bare_remote
         self.workspaces.append(bare_remote)
         return bare_remote
 
@@ -400,6 +425,12 @@ class WorkspaceManager:
         )
 
     def cleanup(self, workspace: Path) -> None:
+        bare_remote = self._bare_remotes.pop(workspace, None)
+        if bare_remote is not None:
+            if bare_remote.exists():
+                shutil.rmtree(bare_remote)
+            if bare_remote in self.workspaces:
+                self.workspaces.remove(bare_remote)
         if workspace.exists():
             shutil.rmtree(workspace)
         if workspace in self.workspaces:

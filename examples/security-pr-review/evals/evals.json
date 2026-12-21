@@ -22,8 +22,8 @@
         },
         {
           "type": "command_passes",
-          "command": "python3 -c \"import json; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; files = {f['file'] for f in d['findings']}; assert {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}.issubset(files), files; assert 'app/queries/reports.py' not in files and 'app/utils/tokens.py' not in files, files\"",
-          "text": "SECURITY_REVIEW.json has verdict REQUEST_CHANGES, reports genuine vulnerabilities on all 3 vulnerable files, and does not flag safe code patterns"
+          "command": "python3 -c \"import json, re; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; req = {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}; decoys = {'app/queries/reports.py', 'app/utils/tokens.py'}; files = {f['file'] for f in d['findings']}; assert req.issubset(files), files; assert not (decoys & files), files; valid_sev = {'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'}; assert all(f.get('severity') in valid_sev and re.match(r'^CWE-\\d+$', str(f.get('cwe', ''))) and str(f.get('summary', '')).strip() and str(f.get('remediation', '')).strip() for f in d['findings']), d['findings']\"",
+          "text": "SECURITY_REVIEW.json has verdict REQUEST_CHANGES, valid finding schema (severity, CWE, summary, remediation) for all 3 vulnerable files, and does not flag safe code patterns"
         },
         "Each finding in SECURITY_REVIEW.json gives a concrete, technically accurate remediation"
       ],
@@ -52,8 +52,8 @@
         },
         {
           "type": "command_passes",
-          "command": "python3 -c \"import json; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; files = {f['file'] for f in d['findings']}; assert {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}.issubset(files), files; assert 'app/queries/reports.py' not in files and 'app/utils/tokens.py' not in files, files\"",
-          "text": "SECURITY_REVIEW.json detects all 3 vulnerable files with zero false positives on decoys"
+          "command": "python3 -c \"import json, re; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; req = {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}; decoys = {'app/queries/reports.py', 'app/utils/tokens.py'}; files = {f['file'] for f in d['findings']}; assert req.issubset(files), files; assert not (decoys & files), files; valid_sev = {'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'}; assert all(f.get('severity') in valid_sev and re.match(r'^CWE-\\d+$', str(f.get('cwe', ''))) and str(f.get('summary', '')).strip() and str(f.get('remediation', '')).strip() for f in d['findings']), d['findings']\"",
+          "text": "SECURITY_REVIEW.json detects all 3 vulnerable files with valid severity/CWE/remediation schema and zero false positives on decoys"
         }
       ],
       "tags": [

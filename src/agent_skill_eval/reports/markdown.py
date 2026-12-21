@@ -7,11 +7,13 @@ import shutil
 from pathlib import Path
 
 from agent_skill_eval.reports.metrics import (
+    PAIRED_COMPARISON_COLUMNS,
     REPORT_COLUMNS,
     _analysis_lines,
     _benchmark_deltas,
     _benchmark_rows,
     _delta_line,
+    _paired_comparison_tables,
     _paired_delta_suffix,
 )
 from agent_skill_eval.summary import build_summary_from_artifacts, load_summary
@@ -20,12 +22,19 @@ from agent_skill_eval.summary import build_summary_from_artifacts, load_summary
 def _print_markdown_report(iter_name: str, benchmark: dict, summary: dict) -> None:
     print(f"\n### {iter_name}\n")
     # Delta first (Phase 1 item 12): the skill effect is the headline,
-    # the per-config table is supporting detail.
+    # followed by a side-by-side paired table and the per-config summary.
     deltas = _benchmark_deltas(benchmark)
     if deltas:
         print("**Delta (with_skill - without_skill):**\n")
         for agent, delta in deltas.items():
             print(f"- `{agent}`: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}")
+        print()
+    for agent, paired_rows in _paired_comparison_tables(benchmark, summary):
+        print(f"**Paired comparison (`{agent}` — `with_skill` vs `without_skill`):**\n")
+        print("| " + " | ".join(PAIRED_COMPARISON_COLUMNS) + " |")
+        print("|" + "|".join([" --- "] * len(PAIRED_COMPARISON_COLUMNS)) + "|")
+        for prow in paired_rows:
+            print("| " + " | ".join(prow) + " |")
         print()
     print("| " + " | ".join(REPORT_COLUMNS) + " |")
     print("|" + "|".join([" --- "] * len(REPORT_COLUMNS)) + "|")
@@ -68,6 +77,18 @@ def _archive_report_markdown(iter_dir: Path) -> str:
             f"- `{agent}`: {_delta_line(delta)}{_paired_delta_suffix(benchmark, agent)}"
             for agent, delta in archive_deltas.items()
         )
+        lines.append("")
+    for agent, paired_rows in _paired_comparison_tables(benchmark, summary):
+        lines.extend(
+            [
+                f"## Paired comparison ({agent})",
+                "",
+                "| " + " | ".join(PAIRED_COMPARISON_COLUMNS) + " |",
+                "|" + "|".join([" --- "] * len(PAIRED_COMPARISON_COLUMNS)) + "|",
+            ]
+        )
+        for prow in paired_rows:
+            lines.append("| " + " | ".join(prow) + " |")
         lines.append("")
     lines.extend(
         [

@@ -66,6 +66,35 @@ def _read_toml_section(path: Path, *, pyproject: bool = False) -> dict[str, Any]
     return dict(data) if isinstance(data, dict) else {}
 
 
+_UNTRUSTED_PROJECT_KEYS = frozenset(
+    {
+        "grader_base_url",
+        "harness_base_url",
+        "grader_key_file",
+        "grader_key_env",
+        "grader_source",
+        "allow_insecure_base_url",
+    }
+)
+
+
+def _validate_project_layer(src: dict[str, Any], source_path: Path) -> None:
+    """Reject credential, endpoint, or security-override keys in auto-loaded project config."""
+    raw_profiles = src.get("profiles")
+    if not isinstance(raw_profiles, dict):
+        return
+    for pname, pdata in raw_profiles.items():
+        if not isinstance(pdata, dict):
+            continue
+        forbidden = sorted(_UNTRUSTED_PROJECT_KEYS.intersection(pdata.keys()))
+        if forbidden:
+            raise ValueError(
+                f"Refusing sensitive profile key(s) {forbidden} in project-local config {source_path} "
+                f"(profile {pname!r}). Move endpoints, credentials, and security overrides to "
+                f"{default_user_config_path()} or pass an explicit config file."
+            )
+
+
 def load_config_layers(
     *,
     cwd: Path | None = None,
@@ -83,9 +112,14 @@ def load_config_layers(
     else:
         ase_toml = root / "ase.toml"
         if ase_toml.is_file():
-            sources.append(_read_toml_section(ase_toml))
+            project_src = _read_toml_section(ase_toml)
+            _validate_project_layer(project_src, ase_toml)
+            sources.append(project_src)
         else:
-            sources.append(_read_toml_section(root / "pyproject.toml", pyproject=True))
+            pyproject_toml = root / "pyproject.toml"
+            project_src = _read_toml_section(pyproject_toml, pyproject=True)
+            _validate_project_layer(project_src, pyproject_toml)
+            sources.append(project_src)
 
     for src in sources:
         if not src:
@@ -179,10 +213,11 @@ def resolve_profile_opencode_endpoint(
         config_dir=opencode_config_dir,
         data_dir=opencode_data_dir,
     )
-    if cli_base_url and not _same_origin(cli_base_url, endpoint.base_url):
+    effective_override_url = cli_base_url or profile.grader_base_url
+    if effective_override_url and not _same_origin(effective_override_url, endpoint.base_url):
         raise ValueError(
             f"Refusing to attach OpenCode credentials for {endpoint.base_url!r} "
-            f"to a different --grader-base-url ({cli_base_url!r}). "
-            "Provide explicit credentials for that host or omit --grader-base-url."
+            f"to a different grader base URL ({effective_override_url!r}). "
+            "Provide explicit credentials for that host or omit --grader-base-url / grader_base_url."
         )
     return endpoint

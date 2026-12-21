@@ -97,6 +97,9 @@ def _classify_run(
     failed = [r for r in results if not r.get("passed") and not r.get("skipped")]
     skipped = [r for r in results if r.get("skipped")]
 
+    should_trigger = bool(meta.get("should_trigger", case_meta.get("should_trigger", True)))
+    triggered = meta["skill_invoked"] if "skill_invoked" in meta else meta.get("skill_triggered")
+
     if not failed:
         if skipped:
             return {
@@ -104,10 +107,20 @@ def _classify_run(
                 "reason": f"{len(skipped)} assertion(s) were skipped by the grader",
                 "failed_assertions": [str(r.get("text") or r.get("assertion_id") or "") for r in skipped],
             }
+        if with_skill and not should_trigger and triggered is True:
+            return {
+                "bucket": "false_trigger",
+                "reason": "negative control triggered skill even though assertions passed",
+                "failed_assertions": [],
+            }
+        if with_skill and should_trigger and triggered is False:
+            return {
+                "bucket": "missing_trigger",
+                "reason": "skill was not detected as invoked on a should_trigger=true case",
+                "failed_assertions": [],
+            }
         return None
 
-    should_trigger = bool(meta.get("should_trigger", case_meta.get("should_trigger", True)))
-    triggered = meta.get("skill_triggered")
     failed_texts = [str(r.get("text") or r.get("assertion_id") or "") for r in failed]
 
     if with_skill and baseline_passed is True:

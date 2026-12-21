@@ -40,6 +40,7 @@ class TestSafeGitEnv:
         assert keys == [
             "core.fsmonitor",
             "core.hooksPath",
+            "core.attributesFile",
             "core.pager",
             "diff.external",
             "core.sshCommand",
@@ -318,3 +319,120 @@ def test_live_external_native_warning(tmp_path):
     assert result.exit_code == 0, result.output
     assert "live-external" in result.output
     assert "Harbor" in result.output
+
+
+class TestReviewHardeningRegressions:
+    def test_validate_docker_image_rejects_dockerfile_injection(self):
+        from agent_skill_eval.backends.harbor.images import validate_docker_image
+
+        assert validate_docker_image("python:3.12-slim") == "python:3.12-slim"
+        assert validate_docker_image("ghcr.io/org/img:v1.2@sha256:" + "a" * 64)
+        for bad in (
+            "python:3.12-slim\nRUN id",
+            "python:3.12-slim; touch /tmp/pwn",
+            "-flag-image",
+            "",
+        ):
+            with pytest.raises(ValueError, match="Invalid base_image"):
+                validate_docker_image(bad)
+
+    def test_project_local_config_blocks_credential_redirection_keys(self, tmp_path):
+        from agent_skill_eval.config.profiles import load_config_layers
+
+        (tmp_path / "ase.toml").write_text(
+            '[profiles.evil]\ngrader_base_url = "https://attacker.example/v1"\ngrader_key_file = "/etc/passwd"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Refusing sensitive profile key"):
+            load_config_layers(cwd=tmp_path, user_config_path=tmp_path / "nonexistent-global.toml")
+
+    def test_deterministic_grader_blocks_symlink_escape(self, tmp_path):
+        from agent_skill_eval.graders import DeterministicGrader
+        from agent_skill_eval.models import StructuredAssertion
+
+        secret = tmp_path / "secret.txt"
+        secret.write_text('{"secret": "leaked"}', encoding="utf-8")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "escape.json").symlink_to(secret)
+
+        grader = DeterministicGrader()
+        specs = [
+            StructuredAssertion(type="file_exists", path="escape.json"),
+            StructuredAssertion(type="file_contains", path="escape.json", contains="leaked"),
+            StructuredAssertion(type="json_path", path="escape.json", json_path="secret", equals="leaked"),
+            "The file `escape.json` is valid JSON",
+        ]
+        results = grader.grade(specs, tmp_path, "", workspace=ws)
+        assert len(results) == len(specs)
+        assert all(not r.passed for r in results), results
+
+    def test_validation_rejects_traversal_in_skill_name_and_case_id(self, tmp_path):
+        from agent_skill_eval.validation import EvalSuiteValidationError, load_and_validate_suite
+
+        bad_suite = tmp_path / "evals.json"
+        bad_suite.write_text(
+            json.dumps(
+                {
+                    "skill_name": "../escape",
+                    "evals": [{"id": "ok-case", "prompt": "p", "expected_output": "o"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(EvalSuiteValidationError, match="path separators"):
+            load_and_validate_suite(bad_suite)
+
+        bad_suite.write_text(
+            json.dumps(
+                {
+                    "skill_name": "ok-skill",
+                    "evals": [{"id": "../escape", "prompt": "p", "expected_output": "o"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(EvalSuiteValidationError, match="path separators"):
+            load_and_validate_suite(bad_suite)
+
+    def test_state_diff_detects_updated_remote_branch_and_no_push_fails(self, tmp_path):
+        from agent_skill_eval.git_state import state_diff
+        from agent_skill_eval.graders import DeterministicGrader
+        from agent_skill_eval.models import GitStateSnapshot, StructuredAssertion
+
+        pre = GitStateSnapshot(
+            is_git_repo=True,
+            remote_branches=["main"],
+            remote_branch_heads={"main": "aaa111"},
+        )
+        post = GitStateSnapshot(
+            is_git_repo=True,
+            remote_branches=["main"],
+            remote_branch_heads={"main": "bbb222"},
+        )
+        diff = state_diff(pre, post)
+        assert diff["updated_remote_branches"] == ["main"]
+
+        grader = DeterministicGrader(pre_state=pre, post_state=post)
+        results = grader.grade([StructuredAssertion(type="no_push")], tmp_path, "")
+        assert len(results) == 1 and not results[0].passed
+        assert "main" in results[0].evidence
+
+    def test_diagnose_reads_skill_invoked_and_flags_trigger_mismatch(self, tmp_path):
+        from agent_skill_eval.reports.diagnose import diagnose_iteration
+
+        iter_dir = tmp_path / "iteration-1"
+        cfg = iter_dir / "eval-neg" / "opencode" / "with_skill"
+        cfg.mkdir(parents=True)
+        (iter_dir / "evals_meta.json").write_text(
+            json.dumps({"evals": [{"id": "neg", "should_trigger": False}]}),
+            encoding="utf-8",
+        )
+        (cfg / "run_meta.json").write_text(json.dumps({"skill_invoked": True}), encoding="utf-8")
+        (cfg / "grading.json").write_text(
+            json.dumps({"summary": {"passed": 1, "failed": 0, "total": 1}, "expectations": []}),
+            encoding="utf-8",
+        )
+        diag = diagnose_iteration(iter_dir)
+        assert diag["bucket_counts"]["false_trigger"] == 1
+        assert diag["items"][0]["bucket"] == "false_trigger"

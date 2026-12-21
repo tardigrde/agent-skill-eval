@@ -5,7 +5,9 @@ RUN if command -v apt-get >/dev/null 2>&1; then \
       && rm -rf /var/lib/apt/lists/*; \
     elif command -v apk >/dev/null 2>&1; then \
       apk add --no-cache git ca-certificates curl bash; \
-    fi
+    fi \
+    && git config --system safe.directory '*' \
+    && if command -v pip >/dev/null 2>&1; then pip install --no-cache-dir pytest==8.3.5; fi
 
 RUN mkdir -p /app
 WORKDIR /app

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -107,7 +108,7 @@ def apply_side_effect_contract(grading: GradingResult, contract, pre_state, post
         for item in post_state.open_prs
         if item.get("number") is not None and item.get("number") not in pre_reviews
     )
-    changed_files = sorted(set(post_state.changed_files))
+    changed_files = sorted(set(post_state.changed_files) - set(pre_state.changed_files))
 
     if new_local and not contract.allow_new_local_branches:
         problems.append("new local branches: " + ", ".join(new_local))
@@ -289,7 +290,10 @@ class EvalRunner:
 
     def run(self, iteration: int = 1) -> Path:
         started = time.time()
-        iteration_dir = self.workspace_base / f"{self.suite.skill_name}-workspace" / f"iteration-{iteration}"
+        safe_skill = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.suite.skill_name)).strip("._-") or "skill"
+        iteration_dir = self.workspace_base / f"{safe_skill}-workspace" / f"iteration-{iteration}"
+        if not iteration_dir.resolve(strict=False).is_relative_to(self.workspace_base.resolve(strict=False)):
+            raise ValueError(f"Iteration directory escapes workspace_base: {iteration_dir}")
         iteration_dir.mkdir(parents=True, exist_ok=True)
 
         # Iteration safety (Phase 4 item 27): never silently overwrite a
@@ -1104,7 +1108,8 @@ class EvalRunner:
                 }
             )
             grading, hook_records = apply_post_grade_hooks(self.post_grade_commands, hook_env, grading)
-            write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
+            redacted_hooks, _ = redact_obj(hook_records, secret_values)
+            write_json_atomic(output_dir / "post_grade_hooks.json", redacted_hooks)
             record("post_grade_hooks_finished", count=len(hook_records))
 
         grading = self._apply_budget_verdict(grading, budget_violations)

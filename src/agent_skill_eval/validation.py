@@ -73,6 +73,17 @@ def load_and_validate_suite(
     if duplicates:
         raise EvalSuiteValidationError(f"Duplicate eval ids: {duplicates}")
 
+    def _unsafe_identifier(value: str) -> bool:
+        return not value or "/" in value or "\\" in value or ".." in Path(value).parts or Path(value).is_absolute()
+
+    if _unsafe_identifier(full_suite.skill_name):
+        raise EvalSuiteValidationError(
+            f"Invalid skill_name {full_suite.skill_name!r}: must not contain path separators or '..'"
+        )
+    bad_ids = [eval_id for eval_id in ids if _unsafe_identifier(eval_id)]
+    if bad_ids:
+        raise EvalSuiteValidationError(f"Invalid eval id(s) {bad_ids}: must not contain path separators or '..'")
+
     try:
         suite = full_suite.filtered_by_ids(eval_ids)
     except ValueError as e:

@@ -16,9 +16,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agent_skill_eval.analysis import safe_eval_dir
 from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
+from agent_skill_eval.git_state import safe_git_env
 from agent_skill_eval.harnesses import detect_skill_invocation, get_harness
+from agent_skill_eval.infra.subprocess import DEFAULT_LOCAL_CMD_TIMEOUT, run_cmd
 from agent_skill_eval.models import AgentType
+from agent_skill_eval.redaction import credential_values, redact_text
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.workspace import WorkspaceManager
 
@@ -31,6 +35,10 @@ class TriggerCase(BaseModel):
     should_trigger: bool
     category: TriggerCategory = "implicit"
     notes: str = ""
+    workspace_files: dict[str, str] = Field(default_factory=dict)
+    uncommitted_files: dict[str, str] = Field(default_factory=dict)
+    staged_files: bool = False
+    local_remote: bool = False
 
 
 class TriggerSuite(BaseModel):
@@ -69,13 +77,18 @@ def load_trigger_suite(path: Path) -> TriggerSuite:
         if "cases" in data:
             return TriggerSuite.model_validate(data)
         if "evals" in data:
-            # Allow running trigger-eval directly against an existing evals.json!
+            # Allow running trigger-eval directly against an existing evals.json,
+            # preserving workspace_files / uncommitted_files / local_remote setup.
             cases = [
                 TriggerCase(
                     id=str(item["id"]),
                     prompt=str(item["prompt"]),
                     should_trigger=bool(item.get("should_trigger", True)),
                     category=("negative" if not item.get("should_trigger", True) else "implicit"),
+                    workspace_files=dict(item.get("workspace_files") or {}),
+                    uncommitted_files=dict(item.get("uncommitted_files") or {}),
+                    staged_files=bool(item.get("staged_files", False)),
+                    local_remote=bool(item.get("local_remote", False)),
                 )
                 for item in data["evals"]
             ]
@@ -106,11 +119,10 @@ def compute_trigger_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
     recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else None
-    f1 = (
-        round(2 * precision * recall / (precision + recall), 4)
-        if (precision is not None and recall is not None and (precision + recall) > 0)
-        else None
-    )
+    if precision is not None and recall is not None:
+        f1: float | None = round(2 * precision * recall / (precision + recall), 4) if (precision + recall) > 0 else 0.0
+    else:
+        f1 = None
     prec_lo, prec_hi = wilson_interval(tp, tp + fp)
     rec_lo, rec_hi = wilson_interval(tp, tp + fn)
 
@@ -131,6 +143,17 @@ def compute_trigger_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _resolve_fixture_map(files: dict[str, str], base_dir: Path) -> dict[str, Path]:
+    resolved: dict[str, Path] = {}
+    root = base_dir.resolve()
+    for dest, rel_src in files.items():
+        src = (base_dir / rel_src).resolve()
+        if not src.is_relative_to(root):
+            raise ValueError(f"Trigger fixture path escapes suite directory: {rel_src}")
+        resolved[dest] = src
+    return resolved
+
+
 def run_trigger_eval(
     *,
     skill_path: Path,
@@ -147,14 +170,44 @@ def run_trigger_eval(
     installer = SkillInstaller(skill_path, allow_external_skill_links=allow_external_skill_links)
     suite = load_trigger_suite(prompts_path)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cases_root = (out_dir / "cases").resolve()
+    cases_root.mkdir(parents=True, exist_ok=True)
     scratch_root = Path(tempfile.mkdtemp(prefix="ase-trigger-eval-"))
+    prompts_dir = prompts_path.resolve().parent
+    secret_values = credential_values()
 
-    def _run_one(case: TriggerCase) -> dict[str, Any]:
-        case_out = out_dir / "cases" / case.id
+    seen_slugs: dict[str, int] = {}
+    indexed_cases: list[tuple[str, TriggerCase]] = []
+    for case in suite.cases:
+        slug = safe_eval_dir(case.id)
+        count = seen_slugs.get(slug, 0) + 1
+        seen_slugs[slug] = count
+        unique_slug = slug if count == 1 else f"{slug}-{count}"
+        indexed_cases.append((unique_slug, case))
+
+    def _run_one(item: tuple[str, TriggerCase]) -> dict[str, Any]:
+        slug, case = item
+        case_out = (cases_root / slug).resolve()
+        if not case_out.is_relative_to(cases_root):
+            raise ValueError(f"Unsafe trigger case path: {case.id!r}")
         case_out.mkdir(parents=True, exist_ok=True)
         ws_mgr = WorkspaceManager(scratch_root)
-        ws = ws_mgr.create_workspace(f"trig-{case.id}")
+        fixture_map = _resolve_fixture_map(case.workspace_files, prompts_dir) if case.workspace_files else None
+        ws = ws_mgr.create_workspace(f"trig-{slug}", fixture_files=fixture_map, local_remote=case.local_remote)
         try:
+            if case.uncommitted_files:
+                uncommitted_map = _resolve_fixture_map(case.uncommitted_files, prompts_dir)
+                ws_mgr.copy_files(ws, uncommitted_map)
+                if case.staged_files:
+                    for rel_name in uncommitted_map:
+                        run_cmd(
+                            ["git", "add", "--", rel_name],
+                            cwd=ws,
+                            env=safe_git_env(),
+                            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+                            capture_output=True,
+                            check=True,
+                        )
             installed = installer.install(ws, agent)
             installed_paths = [installed]
             ws_mgr.exclude_paths(ws, installed_paths)
@@ -174,6 +227,13 @@ def run_trigger_eval(
                 installer.skill_name,
                 installed_paths,
             )
+            for log_name in ("stdout.log", "stderr.log"):
+                log_path = case_out / log_name
+                if log_path.is_file():
+                    raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    redacted_log, changed = redact_text(raw_log, secret_values)
+                    if changed:
+                        write_text_atomic(log_path, redacted_log)
             return {
                 "id": case.id,
                 "category": case.category,
@@ -195,15 +255,15 @@ def run_trigger_eval(
                 "error": f"{type(exc).__name__}: {exc}",
             }
         finally:
-            shutil.rmtree(ws, ignore_errors=True)
+            ws_mgr.cleanup(ws)
 
     try:
-        workers = max(1, min(concurrency, len(suite.cases) or 1))
+        workers = max(1, min(concurrency, len(indexed_cases) or 1))
         if workers == 1:
-            records = [_run_one(case) for case in suite.cases]
+            records = [_run_one(item) for item in indexed_cases]
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                records = list(pool.map(_run_one, suite.cases))
+                records = list(pool.map(_run_one, indexed_cases))
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
 

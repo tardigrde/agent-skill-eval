@@ -210,6 +210,35 @@ class TestReportDeltaFirst:
         _print_table_report("iteration-1", bench.model_dump(), {})
         out = capsys.readouterr().out
         assert out.index("Delta (with_skill") < out.index("Results Summary")
+        assert "Paired Comparison" in out
+        assert "with_skill" in out
+        assert "without_skill" in out
+        assert "(USD)" in out
+        assert "0.0010" in out
+
+    def test_paired_comparison_tables_present_in_markdown_and_html(self, capsys):
+        from agent_skill_eval.reports.metrics import _paired_comparison_tables
+
+        bench = compute_benchmark(_results(), [AgentType.OPENCODE], True).model_dump()
+        tables = _paired_comparison_tables(bench)
+        assert len(tables) == 1
+        agent_name, rows = tables[0]
+        assert agent_name == "opencode"
+        metrics = [r[0] for r in rows]
+        assert "Assertion pass rate (mean)" in metrics
+        assert any(m.startswith("Full case pass (pass^") for m in metrics)
+        assert "Duration — mean" in metrics
+        assert "Tokens — mean" in metrics
+
+        _print_markdown_report("iteration-1", bench, {})
+        md_out = capsys.readouterr().out
+        assert "Paired comparison (`opencode` — `with_skill` vs `without_skill`)" in md_out
+        assert "| Metric | with_skill | without_skill | Delta (with - without) |" in md_out
+
+        _print_html_report("iteration-1", bench, {})
+        html_out = capsys.readouterr().out
+        assert "Paired comparison" in html_out
+        assert "Assertion pass rate (mean)" in html_out
 
 
 class TestStrictAudit:

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,7 @@ from agent_skill_eval.cli.common import (
     AGENT_CHOICES,
     _cleanup_manifest,
     _grader_settings,
+    _is_safe_cleanup_workspace,
     _load_manifest,
     _missing_grader_credentials_message,
     _parse_agent_type_options,
@@ -336,26 +338,41 @@ def cleanup(
         manifest = _load_manifest(iter_dir)
         if manifest is None:
             console.print(f"[yellow]{iter_dir.name}: no cleanup.json, skipping source repo cleanup[/yellow]")
-        elif manifest.remote_branches or manifest.pr_numbers or manifest.merge_request_numbers:
+            continue
+
+        has_remote = bool(manifest.remote_branches or manifest.pr_numbers or manifest.merge_request_numbers)
+        has_workspaces = bool(manifest.workspaces)
+        if not has_remote and not has_workspaces:
+            continue
+
+        if has_remote:
             review_count = len(manifest.merge_request_numbers or manifest.pr_numbers)
             project = manifest.source_repo_project or manifest.source_repo_slug
             console.print(
                 f"[cyan]{iter_dir.name}: cleaning {len(manifest.remote_branches)} branch(es), "
                 f"{review_count} review request(s) on {project}[/cyan]"
             )
+        if has_workspaces:
+            console.print(f"[cyan]{iter_dir.name}: removing {len(manifest.workspaces)} workspace(s)[/cyan]")
 
-            if not yes:
-                confirm = typer.confirm("Proceed?", default=False)
-                if not confirm:
-                    console.print("  [dim]Skipped[/dim]")
-                    continue
+        if not yes:
+            confirm = typer.confirm("Proceed?", default=False)
+            if not confirm:
+                console.print("  [dim]Skipped[/dim]")
+                continue
 
+        if has_remote:
             _cleanup_manifest(manifest, source_repo=manifest.source_repo)
 
-        if manifest and manifest.workspaces:
+        if has_workspaces:
+            allowed_roots = (workspace, iter_dir.parent, iter_dir.parent.parent, Path(tempfile.gettempdir()))
             for ws_path in manifest.workspaces:
                 ws = Path(ws_path)
-                if ws.exists():
+                if _is_safe_cleanup_workspace(ws, allowed_roots):
                     shutil.rmtree(ws)
+                elif ws.exists() or ws.is_symlink():
+                    console.print(
+                        f"  [yellow]Refusing to remove unsafe workspace path from cleanup.json: {ws}[/yellow]"
+                    )
 
     console.print("[green]Cleanup complete![/green]")

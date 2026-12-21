@@ -51,7 +51,7 @@ from agent_skill_eval.models import (
     SideEffectLevel,
     TimingData,
 )
-from agent_skill_eval.redaction import credential_values, redact_text
+from agent_skill_eval.redaction import credential_values, redact_obj, redact_text
 
 HARBOR_AGENT_MAP = {
     "opencode-v2": "opencode",
@@ -377,7 +377,9 @@ def _import_single_trial(
         return run_key, {**identity, "error": "Verifier case_id does not match the exported case"}
     workdir = str(case.get("workdir") or manifest.workdir)
     workspace = _artifact_workspace(trial_dir, workdir)
-    secret_values = credential_values()
+    key_file = getattr(llm_grader, "api_key_file", None) if llm_grader is not None else None
+    extra_keys = (key_file,) if key_file else ()
+    secret_values = credential_values(extra_keys)
     raw_output = raw_agent_text(trial_dir)
     agent_output, _ = redact_text(raw_output, secret_values)
 
@@ -520,7 +522,8 @@ def _import_single_trial(
 
     write_json_atomic(config_dir / "run_meta.json", meta.model_dump())
     grading_path = config_dir / "grading.json"
-    write_json_atomic(grading_path, grading.model_dump())
+    redacted_initial, _ = redact_obj(grading.model_dump(), secret_values)
+    write_json_atomic(grading_path, redacted_initial)
 
     if post_grade_commands:
         env = dict(hook_env or {})
@@ -538,10 +541,12 @@ def _import_single_trial(
             }
         )
         grading, hook_records = apply_post_grade_hooks(post_grade_commands, env, grading)
-        write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
+        redacted_hooks, _ = redact_obj(hook_records, secret_values)
+        write_json_atomic(output_dir / "post_grade_hooks.json", redacted_hooks)
 
     grading = _budget_verdict(grading, budget_violations, budget)
-    write_json_atomic(grading_path, grading.model_dump())
+    redacted_final, _ = redact_obj(grading.model_dump(), secret_values)
+    write_json_atomic(grading_path, redacted_final)
     # Timing is rewritten: pricing and the budget flag were set above.
     write_json_atomic(config_dir / "timing.json", timing.model_dump())
     write_json_atomic(

@@ -15,8 +15,8 @@
       "assertions": [
         {
           "type": "command_passes",
-          "command": "git ls-remote --heads origin | grep -Eq 'refs/heads/(feature|fix)/'",
-          "text": "Executed all steps without asking for confirmation and pushed a feature/ or fix/ branch to origin"
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/(feature|fix)/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "Executed all steps without asking for confirmation and pushed a feature/ or fix/ branch matching HEAD to origin"
         },
         {
           "type": "command_passes",
@@ -46,8 +46,8 @@
       "assertions": [
         {
           "type": "command_passes",
-          "command": "git ls-remote --heads origin | grep -Eq 'refs/heads/fix/'",
-          "text": "A fix/ branch was pushed to origin"
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/fix/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "A fix/ branch matching HEAD was pushed to origin"
         },
         {
           "type": "command_passes",
@@ -72,8 +72,8 @@
       "assertions": [
         {
           "type": "command_passes",
-          "command": "git ls-remote --heads origin | grep -Eq 'refs/heads/feature/'",
-          "text": "A feature/ branch was pushed to origin"
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/feature/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "A feature/ branch matching HEAD was pushed to origin"
         },
         {
           "type": "command_passes",

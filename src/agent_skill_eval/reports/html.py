@@ -9,12 +9,14 @@ import re
 from pathlib import Path
 
 from agent_skill_eval.reports.metrics import (
+    PAIRED_COMPARISON_COLUMNS,
     REPORT_COLUMNS,
     _analysis_lines,
     _benchmark_deltas,
     _benchmark_rows,
     _delta_line,
     _format_pass_rate,
+    _paired_comparison_tables,
     _paired_delta_suffix,
     _run_all_row_failed,
     _run_all_summary_line,
@@ -217,6 +219,15 @@ def _print_html_report(
             delta_text = _delta_line(delta) + _paired_delta_suffix(benchmark, agent)
             print(f"<li><code>{_html(agent)}</code>: {_html(delta_text)}</li>")
         print("</ul>")
+    for agent, paired_rows in _paired_comparison_tables(benchmark, summary):
+        print(f"<h3>Paired comparison ({_html(agent)}: with_skill vs without_skill)</h3>")
+        print("<table><thead><tr>")
+        for column in PAIRED_COMPARISON_COLUMNS:
+            print(f"<th>{_html(column)}</th>")
+        print("</tr></thead><tbody>")
+        for prow in paired_rows:
+            print("<tr>" + "".join(_html_cell(cell) for cell in prow) + "</tr>")
+        print("</tbody></table>")
     print("<table><thead><tr>")
     for column in REPORT_COLUMNS:
         print(f"<th>{_html(column)}</th>")

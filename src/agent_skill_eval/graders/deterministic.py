@@ -26,6 +26,7 @@ from agent_skill_eval.models import (
     GitStateSnapshot,
     StructuredAssertion,
 )
+from agent_skill_eval.redaction import _SENSITIVE_NAME_RE
 
 
 def _get_fetch_pr_fn() -> Callable[..., dict[str, Any] | None]:
@@ -391,31 +392,36 @@ class DeterministicGrader:
                 )
 
         cmd_env = os.environ.copy()
-        if self.run_as_unprivileged:
-            for secret_var in (
-                "OPENROUTER_API_KEY",
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENCODE_API_KEY",
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "RESPONSES_API_KEY",
-                "AGENTIC_CHAT_API_KEY",
+        for env_key in list(cmd_env.keys()):
+            if _SENSITIVE_NAME_RE.search(env_key) or (
+                env_key.lower() in ("http_proxy", "https_proxy") and "@" in cmd_env[env_key]
             ):
-                cmd_env.pop(secret_var, None)
+                cmd_env.pop(env_key, None)
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
         if self.verifier_files_dir is not None and self.verifier_files_dir.exists():
             cmd_env["ASE_VERIFIER_FILES"] = str(self.verifier_files_dir)
 
         run_kwargs: dict[str, Any] = {}
-        if self.run_as_unprivileged and hasattr(os, "geteuid") and os.geteuid() == 0:
+        if self.run_as_unprivileged:
+            # Allow git commands run as unprivileged user to inspect root-owned
+            # container workspaces and /srv/origin.git without dubious-ownership errors.
             try:
-                import pwd
+                existing_count = int(cmd_env.get("GIT_CONFIG_COUNT", "0"))
+            except ValueError:
+                existing_count = 0
+            cmd_env[f"GIT_CONFIG_KEY_{existing_count}"] = "safe.directory"
+            cmd_env[f"GIT_CONFIG_VALUE_{existing_count}"] = "*"
+            cmd_env["GIT_CONFIG_COUNT"] = str(existing_count + 1)
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    import pwd
 
-                pwd.getpwnam("nobody")
-                run_kwargs["user"] = "nobody"
-            except (ImportError, KeyError):
-                pass
+                    pw = pwd.getpwnam("nobody")
+                    run_kwargs["user"] = pw.pw_uid
+                    run_kwargs["group"] = pw.pw_gid
+                    run_kwargs["extra_groups"] = []
+                except (ImportError, KeyError):
+                    pass
 
         timeout = assertion.timeout or 60
         try:
@@ -566,7 +572,27 @@ class DeterministicGrader:
         ws = self._resolve_workspace(output_dir, workspace)
         if not ws.exists():
             return None, None, self._structured_result(assertion, False, "Workspace not available")
-        return ws, ws / rel, None
+        ws_root = ws.resolve(strict=False)
+        target = ws / rel
+        # Reject symlinks at any component along rel, or targets resolving outside ws.
+        cur = ws
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return (
+                    None,
+                    None,
+                    self._structured_result(
+                        assertion, False, f"Symlink path not permitted inside workspace: {assertion.path}"
+                    ),
+                )
+        if not target.resolve(strict=False).is_relative_to(ws_root):
+            return (
+                None,
+                None,
+                self._structured_result(assertion, False, f"Path escapes workspace root: {assertion.path}"),
+            )
+        return ws, target, None
 
     def _combined_logs(self, output_dir: Path, agent_output: str = "") -> str:
         chunks = [agent_output]
@@ -1093,8 +1119,11 @@ class DeterministicGrader:
                 evidence=f"Workspace not available. Searched for: {patterns}",
             )
 
+        ws_root = ws.resolve(strict=False)
         for pattern in patterns:
-            candidates = list(ws.rglob(pattern))
+            candidates = [
+                p for p in ws.rglob(pattern) if not p.is_symlink() and p.resolve(strict=False).is_relative_to(ws_root)
+            ]
             if candidates:
                 return AssertionResult(
                     text=assertion,
@@ -1228,7 +1257,10 @@ class DeterministicGrader:
         if not ws.exists():
             return AssertionResult(text=assertion, passed=False, evidence="Workspace not available for JSON check")
 
+        ws_root = ws.resolve(strict=False)
         for json_file in ws.rglob("*.json"):
+            if json_file.is_symlink() or not json_file.resolve(strict=False).is_relative_to(ws_root):
+                continue
             try:
                 json.loads(json_file.read_text())
                 return AssertionResult(

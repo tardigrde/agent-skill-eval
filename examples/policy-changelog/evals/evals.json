@@ -86,6 +86,30 @@
         {
           "type": "file_contains",
           "path": "RELEASE_NOTES.md",
+          "contains": "## Breaking Changes",
+          "text": "Breaking Changes section is included"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "CVE-2026-1042",
+          "text": "Public CVE identifier is preserved"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "[SECURITY]",
+          "text": "Security entry uses the required [SECURITY] tag"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "## Upgrade Notes",
+          "text": "Major release includes Upgrade Notes section"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
           "contains": "<!-- semver-bump: major -->",
           "text": "Required semver footer present"
         },

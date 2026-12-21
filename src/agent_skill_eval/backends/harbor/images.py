@@ -11,11 +11,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
 
-from agent_skill_eval.harbor.taskgen import _BASE_PACKAGES, VERIFIER_PYDANTIC_VERSION
+from agent_skill_eval.harbor.taskgen import _BASE_PACKAGES, VERIFIER_PYDANTIC_VERSION, VERIFIER_PYTEST_VERSION
 from agent_skill_eval.infra.subprocess import (
     DEFAULT_HARBOR_JOB_TIMEOUT,
     DEFAULT_LOCAL_CMD_TIMEOUT,
@@ -24,13 +25,22 @@ from agent_skill_eval.infra.subprocess import (
 
 logger = logging.getLogger(__name__)
 
-VERIFIER_PYTEST_VERSION = "8.3.5"
-_ENV_IMAGE_SCHEMA = "ase-env-v1"
-_VERIFIER_IMAGE_SCHEMA = "ase-verifier-v1"
+_ENV_IMAGE_SCHEMA = "ase-env-v2"
+_VERIFIER_IMAGE_SCHEMA = "ase-verifier-v2"
+_IMAGE_RE = re.compile(r"[A-Za-z0-9._:/@+-]+")
+_URL_USERINFO_RE = re.compile(r"://[^/@\s]+@")
+
+
+def validate_docker_image(image: str, *, label: str = "base_image") -> str:
+    """Validate a Docker image reference against Dockerfile instruction injection."""
+    if not image or image.startswith("-") or not _IMAGE_RE.fullmatch(image):
+        raise ValueError(f"Invalid {label}: {image!r}")
+    return image
 
 
 def render_shared_env_base_dockerfile(base_image: str) -> str:
     """Dockerfile for the shared cached environment base image."""
+    validate_docker_image(base_image)
     return (
         "\n".join(
             [
@@ -41,7 +51,12 @@ def render_shared_env_base_dockerfile(base_image: str) -> str:
                 "      && rm -rf /var/lib/apt/lists/*; \\",
                 "    elif command -v apk >/dev/null 2>&1; then \\",
                 f"      apk add --no-cache {_BASE_PACKAGES}; \\",
-                "    fi",
+                "    fi \\",
+                "    && git config --system safe.directory '*' \\",
+                (
+                    "    && if command -v pip >/dev/null 2>&1; then "
+                    f"pip install --no-cache-dir pytest=={VERIFIER_PYTEST_VERSION}; fi"
+                ),
                 "",
             ]
         )
@@ -55,6 +70,7 @@ def render_shared_verifier_base_dockerfile(
     pytest_version: str = VERIFIER_PYTEST_VERSION,
 ) -> str:
     """Dockerfile for the shared cached verifier base image."""
+    validate_docker_image(base_image, label="verifier_base_image")
     return (
         "\n".join(
             [
@@ -65,7 +81,8 @@ def render_shared_verifier_base_dockerfile(
                 "      && rm -rf /var/lib/apt/lists/*; \\",
                 "    elif command -v apk >/dev/null 2>&1; then \\",
                 f"      apk add --no-cache {_BASE_PACKAGES}; \\",
-                "    fi",
+                "    fi \\",
+                "    && git config --system safe.directory '*'",
                 "",
                 f"RUN pip install --no-cache-dir pydantic=={pydantic_version} pytest=={pytest_version}",
                 "",
@@ -113,10 +130,15 @@ _PROXY_BUILD_ARGS = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTT
 def _proxy_build_args() -> list[str]:
     args: list[str] = []
     for key in _PROXY_BUILD_ARGS:
-        val = os.environ.get(key)
-        if val:
-            args.extend(["--build-arg", f"{key}={val}"])
+        if os.environ.get(key):
+            # Pass key name only so Docker reads the value from the child environment
+            # without exposing proxy credentials in process argv (/proc/<pid>/cmdline).
+            args.extend(["--build-arg", key])
     return args
+
+
+def _redact_url_userinfo(text: str) -> str:
+    return _URL_USERINFO_RE.sub("://[REDACTED]@", text)
 
 
 def _build_image(docker_bin: str, tag: str, dockerfile_text: str) -> bool:
@@ -130,11 +152,13 @@ def _build_image(docker_bin: str, tag: str, dockerfile_text: str) -> bool:
             check=False,
         )
     if result.returncode != 0:
+        err_output = result.stderr or result.stdout or ""
+        err_text = err_output.decode("utf-8", errors="replace") if isinstance(err_output, bytes) else str(err_output)
         logger.warning(
             "Failed to build cached image %s (exit %s): %s",
             tag,
             result.returncode,
-            (result.stderr or result.stdout or "").strip()[-400:],
+            _redact_url_userinfo(err_text.strip()[-400:]),
         )
         return False
     return True
@@ -152,6 +176,8 @@ def ensure_cached_images(
     fails, returns ``(None, None)`` for the unavailable image so callers fall
     back gracefully to self-contained per-task Dockerfiles.
     """
+    validate_docker_image(base_image)
+    validate_docker_image(verifier_base_image, label="verifier_base_image")
     if os.environ.get("ASE_DISABLE_IMAGE_CACHE") == "1":
         return None, None
     resolved_docker = docker_bin or shutil.which("docker")

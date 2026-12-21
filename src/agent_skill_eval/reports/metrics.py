@@ -294,6 +294,148 @@ REPORT_COLUMNS = [
     "Cost med/p90 (USD)",
 ]
 
+PAIRED_COMPARISON_COLUMNS = [
+    "Metric",
+    "with_skill",
+    "without_skill",
+    "Delta (with - without)",
+]
+
+
+def _fmt_signed_usd(value: float) -> str:
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}${abs(value):.4f}"
+
+
+def _paired_comparison_tables(
+    benchmark: dict, summary: dict | None = None
+) -> list[tuple[str, list[tuple[str, str, str, str]]]]:
+    """Build side-by-side (with_skill vs without_skill) comparison tables per agent.
+
+    Separates assertion-level pass rate from full-case pass^k, and separates
+    mean (used for headline deltas) from median/p90 so readers never confuse
+    estimands.
+    """
+    run_summary = benchmark.get("run_summary") or {}
+    agents: list[str] = []
+    for key in run_summary:
+        if key.endswith("_with_skill"):
+            agent = key[: -len("_with_skill")]
+            if f"{agent}_without_skill" in run_summary and agent not in agents:
+                agents.append(agent)
+
+    tables: list[tuple[str, list[tuple[str, str, str, str]]]] = []
+    deltas = benchmark.get("deltas") or {}
+    paired_map = benchmark.get("paired") or {}
+    trigger_map = (summary or {}).get("trigger_rate") or {}
+
+    for agent in agents:
+        w = run_summary[f"{agent}_with_skill"]
+        wo = run_summary[f"{agent}_without_skill"]
+        delta = deltas.get(agent) or {}
+        paired = paired_map.get(agent) or {}
+
+        w_pr = (w.get("pass_rate") or {}).get("mean", 0.0)
+        wo_pr = (wo.get("pass_rate") or {}).get("mean", 0.0)
+        d_pr = delta.get("pass_rate", w_pr - wo_pr)
+        pr_delta_str = f"{d_pr:+.1%}"
+        if paired.get("mean_case_delta") is not None:
+            pr_delta_str += f" (W{paired.get('wins', 0)}/L{paired.get('losses', 0)}/T{paired.get('ties', 0)})"
+
+        w_hat = w.get("pass_hat_k", w.get("full_pass_rate", 0.0))
+        wo_hat = wo.get("pass_hat_k", wo.get("full_pass_rate", 0.0))
+        w_cases = w.get("cases")
+        wo_cases = wo.get("cases")
+        w_inc = w.get("incomplete_cases", 0)
+        wo_inc = wo.get("incomplete_cases", 0)
+        w_n = (w_cases - w_inc) if isinstance(w_cases, int) else None
+        wo_n = (wo_cases - wo_inc) if isinstance(wo_cases, int) else None
+        w_hat_str = f"{w_hat:.0%} ({round(w_hat * w_n)}/{w_n})" if w_n else f"{w_hat:.0%}"
+        wo_hat_str = f"{wo_hat:.0%} ({round(wo_hat * wo_n)}/{wo_n})" if wo_n else f"{wo_hat:.0%}"
+
+        w_t = w.get("time_seconds") or {}
+        wo_t = wo.get("time_seconds") or {}
+        w_t_mean, wo_t_mean = w_t.get("mean", 0.0), wo_t.get("mean", 0.0)
+        w_t_med, wo_t_med = w_t.get("median", 0.0), wo_t.get("median", 0.0)
+        w_t_p90, wo_t_p90 = w_t.get("p90", 0.0), wo_t.get("p90", 0.0)
+
+        w_tok = w.get("tokens") or {}
+        wo_tok = wo.get("tokens") or {}
+        w_tok_mean, wo_tok_mean = w_tok.get("mean", 0.0), wo_tok.get("mean", 0.0)
+        w_tok_med, wo_tok_med = w_tok.get("median", 0.0), wo_tok.get("median", 0.0)
+        w_tok_p90, wo_tok_p90 = w_tok.get("p90", 0.0), wo_tok.get("p90", 0.0)
+
+        rows: list[tuple[str, str, str, str]] = [
+            ("Assertion pass rate (mean)", f"{w_pr:.1%}", f"{wo_pr:.1%}", pr_delta_str),
+            (f"Full case pass (pass^{w.get('k', 1)})", w_hat_str, wo_hat_str, f"{w_hat - wo_hat:+.1%}"),
+            (
+                "Duration — mean",
+                f"{w_t_mean:.1f}s",
+                f"{wo_t_mean:.1f}s",
+                f"{delta.get('time_seconds', w_t_mean - wo_t_mean):+.1f}s",
+            ),
+            (
+                "Duration — med / p90",
+                f"{w_t_med:.1f}s / {w_t_p90:.1f}s",
+                f"{wo_t_med:.1f}s / {wo_t_p90:.1f}s",
+                f"{w_t_med - wo_t_med:+.1f}s / {w_t_p90 - wo_t_p90:+.1f}s",
+            ),
+            (
+                "Tokens — mean",
+                f"{w_tok_mean:,.0f}",
+                f"{wo_tok_mean:,.0f}",
+                f"{delta.get('tokens', w_tok_mean - wo_tok_mean):+,.0f}",
+            ),
+            (
+                "Tokens — med / p90",
+                f"{w_tok_med:,.0f} / {w_tok_p90:,.0f}",
+                f"{wo_tok_med:,.0f} / {wo_tok_p90:,.0f}",
+                f"{w_tok_med - wo_tok_med:+,.0f} / {w_tok_p90 - wo_tok_p90:+,.0f}",
+            ),
+        ]
+
+        w_cost = w.get("cost_usd")
+        wo_cost = wo.get("cost_usd")
+        if w_cost and wo_cost:
+            w_cm, wo_cm = w_cost.get("mean", 0.0), wo_cost.get("mean", 0.0)
+            w_cmed, wo_cmed = w_cost.get("median", 0.0), wo_cost.get("median", 0.0)
+            w_cp90, wo_cp90 = w_cost.get("p90", 0.0), wo_cost.get("p90", 0.0)
+            d_cost = delta.get("cost_usd")
+            rows.append(
+                (
+                    "Cost — mean (USD)",
+                    f"${w_cm:.4f}",
+                    f"${wo_cm:.4f}",
+                    _fmt_signed_usd(d_cost if d_cost is not None else (w_cm - wo_cm)),
+                )
+            )
+            rows.append(
+                (
+                    "Cost — med / p90 (USD)",
+                    f"${w_cmed:.4f} / ${w_cp90:.4f}",
+                    f"${wo_cmed:.4f} / ${wo_cp90:.4f}",
+                    f"{_fmt_signed_usd(w_cmed - wo_cmed)} / {_fmt_signed_usd(w_cp90 - wo_cp90)}",
+                )
+            )
+        else:
+            rows.append(("Cost — mean (USD)", "n/a", "n/a", "n/a"))
+
+        w_skip = int(w.get("skipped_assertions", 0))
+        wo_skip = int(wo.get("skipped_assertions", 0))
+        rows.append(("Skipped assertions", str(w_skip), str(wo_skip), f"{w_skip - wo_skip:+d}"))
+
+        trig = trigger_map.get(f"{agent}_with_skill")
+        if trig:
+            pos = trig.get("positive") or {}
+            neg = trig.get("negative") or {}
+            pos_str = f"{pos.get('invoked', 0)}/{pos.get('known', 0)} pos"
+            neg_str = f"{neg.get('invoked', 0)}/{neg.get('known', 0)} neg"
+            rows.append(("Skill trigger (with_skill)", f"{pos_str}, {neg_str}", "n/a", "—"))
+
+        tables.append((agent, rows))
+
+    return tables
+
 
 def _run_all_manifest_iteration(path: Path) -> int:
     prefix = "run-all-iteration-"

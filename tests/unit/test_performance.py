@@ -80,7 +80,7 @@ class TestSharedCachedDockerImages:
         monkeypatch.delenv("ASE_DISABLE_IMAGE_CACHE", raising=False)
         for proxy_key in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
             monkeypatch.delenv(proxy_key, raising=False)
-        monkeypatch.setenv("https_proxy", "http://proxy.internal:3128")
+        monkeypatch.setenv("https_proxy", "http://user:secret@proxy.internal:3128")
         monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
 
         ensure_cached_images("python:3.12-slim", docker_bin="docker")
@@ -88,8 +88,10 @@ class TestSharedCachedDockerImages:
         assert build_calls
         for cmd in build_calls:
             assert "--build-arg" in cmd
-            assert "https_proxy=http://proxy.internal:3128" in cmd
-            assert "no_proxy=localhost,127.0.0.1" in cmd
+            assert "https_proxy" in cmd
+            assert "no_proxy" in cmd
+            # Proxy URL values (which may contain credentials) must never appear in argv.
+            assert all("secret" not in arg and "proxy.internal" not in arg for arg in cmd)
 
     def test_export_with_prebuilt_images_skips_apt_and_pip(self, tmp_path: Path) -> None:
         export_suite(
@@ -337,7 +339,9 @@ class TestConcurrentGradingAndRunAllHarbor:
         evals_dir = skill_dir / "evals"
         evals_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text((SKILL / "SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
-        (evals_dir / "evals.json").write_text(EVALS.read_text(encoding="utf-8"), encoding="utf-8")
+        evals_data = json.loads(EVALS.read_text(encoding="utf-8"))
+        evals_data["evals"] = [c for c in evals_data["evals"] if c["id"] == "content-contains"]
+        (evals_dir / "evals.json").write_text(json.dumps(evals_data), encoding="utf-8")
 
         template = _write_template(tmp_path)
         fake = tmp_path / "fake-harbor"

@@ -16,7 +16,7 @@ from typing import Any, Optional
 import yaml
 
 from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
-from agent_skill_eval.backends.harbor.images import ensure_cached_images
+from agent_skill_eval.backends.harbor.images import ensure_cached_images, validate_docker_image
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
 from agent_skill_eval.graders import LLMGrader, resolve_grader_api, validate_base_url
 from agent_skill_eval.harbor import require_harbor
@@ -97,6 +97,7 @@ class HarborRunOptions:
         # grader that runs all agree on the effective API shape. An invalid
         # shape also fails here, before any Harbor job starts.
         self.grader_base_url, self.grader_api = resolve_grader_api(self.grader_api, self.grader_base_url)
+        validate_docker_image(self.base_image)
         validate_base_url(self.grader_base_url, allow_insecure=self.allow_insecure_base_url, what="grader base URL")
         validate_base_url(self.agent_base_url, allow_insecure=self.allow_insecure_base_url, what="harness base URL")
 

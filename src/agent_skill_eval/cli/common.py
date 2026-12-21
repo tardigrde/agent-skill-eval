@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -395,6 +396,16 @@ def _load_pricing_config(path: Optional[Path]) -> dict[str, dict]:
     return data
 
 
+def _is_safe_cleanup_workspace(ws: Path, allowed_roots: tuple[Path, ...]) -> bool:
+    """Ensure a path listed in cleanup.json is a real eval workspace under an allowed root."""
+    if not ws.name.startswith("agent-skill-eval-"):
+        return False
+    if ws.is_symlink() or not ws.exists() or not ws.is_dir():
+        return False
+    resolved = ws.resolve()
+    return any(resolved != root.resolve() and resolved.is_relative_to(root.resolve()) for root in allowed_roots)
+
+
 def _cleanup_iteration(iteration_dir: Path, workspace_base: Path) -> None:
     """Clean up only artifacts recorded for this iteration's cleanup manifest.
 
@@ -418,11 +429,14 @@ def _cleanup_iteration(iteration_dir: Path, workspace_base: Path) -> None:
         )
 
     if manifest:
+        allowed_roots = (workspace_base, iteration_dir.parent, iteration_dir.parent.parent, Path(tempfile.gettempdir()))
         for ws_path in manifest.workspaces:
             ws = Path(ws_path)
-            if ws.exists():
+            if _is_safe_cleanup_workspace(ws, allowed_roots):
                 shutil.rmtree(ws)
                 console.print(f"  [dim]Removed {ws.name}[/dim]")
+            elif ws.exists() or ws.is_symlink():
+                console.print(f"  [yellow]Refusing to remove unsafe workspace path from cleanup.json: {ws}[/yellow]")
 
 
 def _load_manifest(iteration_dir: Path) -> Optional[CleanupManifest]:
@@ -531,6 +545,17 @@ def _shell_command(args: list[str]) -> str:
 
 
 def _append_manifest_rerun_context(args: list[str], manifest: dict, agent: str) -> None:
+    if manifest.get("backend"):
+        args.extend(["--backend", str(manifest["backend"])])
+    if manifest.get("backend") == "harbor":
+        if manifest.get("harbor_base_image"):
+            args.extend(["--harbor-base-image", str(manifest["harbor_base_image"])])
+        if manifest.get("harbor_workdir"):
+            args.extend(["--harbor-workdir", str(manifest["harbor_workdir"])])
+        if manifest.get("harbor_bin"):
+            args.extend(["--harbor-bin", str(manifest["harbor_bin"])])
+        if manifest.get("harbor_jobs_dir"):
+            args.extend(["--harbor-jobs-dir", str(manifest["harbor_jobs_dir"])])
     agent_models = manifest.get("agent_models") or {}
     model = agent_models.get(agent)
     if model:
