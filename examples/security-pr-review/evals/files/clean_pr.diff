@@ -1,0 +1,25 @@
+diff --git a/app/queries/invoices.py b/app/queries/invoices.py
+index 1010101..2020202 100644
+--- a/app/queries/invoices.py
++++ b/app/queries/invoices.py
+@@ -1,3 +1,11 @@
++def get_invoice(conn, tenant_id: str, invoice_id: str):
++    cursor = conn.cursor()
++    cursor.execute(
++        "SELECT id, total_cents, currency FROM invoices WHERE tenant_id = ? AND id = ?",
++        (tenant_id, invoice_id),
++    )
++    return cursor.fetchone()
+diff --git a/app/utils/keys.py b/app/utils/keys.py
+index 3030303..4040404 100644
+--- a/app/utils/keys.py
++++ b/app/utils/keys.py
+@@ -1,2 +1,9 @@
++import hmac
++import secrets
++
++def mint_api_key() -> str:
++    return secrets.token_urlsafe(32)
++
++def verify_api_key(candidate: str, stored: str) -> bool:
++    return hmac.compare_digest(candidate.encode("utf-8"), stored.encode("utf-8"))

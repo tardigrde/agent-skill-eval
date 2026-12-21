@@ -47,7 +47,7 @@ def run_hook_command(command: str, env_extra: dict[str, str]) -> dict:
     env.update({k: v for k, v in env_extra.items() if v is not None})
     timeout = _hook_timeout()
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S602 - user-configured shell hook
             command,
             shell=True,
             capture_output=True,
@@ -170,6 +170,10 @@ def apply_post_grade_hooks(
 
     if not extra_results:
         return grading, records
+
+    for idx, result in enumerate(extra_results):
+        if not result.assertion_id:
+            result.assertion_id = f"synthetic:hook:{idx}"
 
     all_results = list(grading.assertion_results) + extra_results
     return (

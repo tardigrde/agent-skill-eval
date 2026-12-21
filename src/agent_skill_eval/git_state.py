@@ -61,6 +61,7 @@ def safe_git_env(workspace: Path | None = None) -> dict[str, str]:
     overrides = {
         "core.fsmonitor": "",
         "core.hooksPath": os.devnull,
+        "core.attributesFile": os.devnull,
         "core.pager": "cat",
         "diff.external": "",
         "core.sshCommand": "false",
@@ -76,14 +77,18 @@ def safe_git_env(workspace: Path | None = None) -> dict[str, str]:
 
 
 def _run(args: list[str], cwd: Path) -> str:
-    result = subprocess.run(
-        args,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=safe_git_env(cwd),
-    )
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=safe_git_env(cwd),
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout or ""
 
 
@@ -380,6 +385,11 @@ def state_diff(pre: GitStateSnapshot, post: GitStateSnapshot) -> dict:
 
     new_branches = sorted(set(post.local_branches) - pre_local)
     new_remote_branches = sorted(set(post.remote_branches) - pre_remote)
+    updated_remote_branches = sorted(
+        branch
+        for branch, sha in post.remote_branch_heads.items()
+        if branch in pre.remote_branch_heads and pre.remote_branch_heads[branch] != sha
+    )
 
     pre_head = pre.head_sha
     post_head = post.head_sha
@@ -417,6 +427,7 @@ def state_diff(pre: GitStateSnapshot, post: GitStateSnapshot) -> dict:
     return {
         "new_branches": new_branches,
         "new_remote_branches": new_remote_branches,
+        "updated_remote_branches": updated_remote_branches,
         "current_branch": post.current_branch,
         "current_branch_changed": pre.current_branch != post.current_branch,
         "head_advanced": head_advanced,

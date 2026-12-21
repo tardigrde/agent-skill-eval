@@ -39,9 +39,8 @@ class ProgressLog:
             **{k: v for k, v in fields.items() if v is not None},
         }
         line = json.dumps(record)
-        with self._lock:
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+        with self._lock, open(self.path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
 def run_label(eval_id, agent: str, with_skill: bool, run_index: int, runs: int) -> str:

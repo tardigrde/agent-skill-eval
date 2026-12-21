@@ -1,0 +1,11 @@
+{
+  "service_name": "svc-cache-worker",
+  "port": 9999,
+  "log_level": "warning",
+  "max_retries": 0,
+  "environment": "staging",
+  "features": {
+    "cache_enabled": true,
+    "cache_ttl_seconds": 120
+  }
+}

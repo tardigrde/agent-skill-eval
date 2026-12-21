@@ -1,8 +1,8 @@
 # agent-skill-eval Makefile
 #
 # Usage:
-#   make cheap-eval SKILL=examples/fix-failing-tests EVALS=examples/fix-failing-tests/evals/evals.json
-#   make fake-eval  SKILL=examples/fix-failing-tests EVALS=examples/fix-failing-tests/evals/evals.json
+#   make cheap-eval SKILL=skills/debug-regression EVALS=examples/debug-regression/evals/evals.json
+#   make fake-eval  SKILL=skills/debug-regression EVALS=examples/debug-regression/evals/evals.json
 #   make test
 #   make lint
 #
@@ -18,8 +18,8 @@
 # Read OPENROUTER_API_KEY from .env if not already in shell
 OPENROUTER_API_KEY ?= $(shell grep -s '^OPENROUTER_API_KEY' .env | cut -d= -f2- | tr -d '"' | tr -d "'")
 
-SKILL  ?= skills/fix-failing-tests
-EVALS  ?= examples/fix-failing-tests/evals/evals.json
+SKILL  ?= skills/debug-regression
+EVALS  ?= examples/debug-regression/evals/evals.json
 
 # Pinned free/cheap models (see config/baseline.env to override).
 # claude-code needs a real Anthropic model ID: the claude CLI validates
@@ -83,7 +83,7 @@ test:
 
 ## test-e2e: free end-to-end pipeline tests only (fake harness, no API calls)
 test-e2e:
-	uv run pytest -v tests/test_e2e.py -m "not live"
+	uv run pytest -v tests/e2e/test_e2e.py -m "not live"
 
 ## test-live: paid e2e tests against real agents + grader (claude-code, opencode, codex)
 test-live: export ASE_LIVE        = 1
@@ -95,7 +95,7 @@ test-live: export OPENCODE_MODEL         := $(OPENCODE_MODEL)
 test-live: export CODEX_MODEL            := $(CODEX_MODEL)
 test-live: export GRADER_MODEL           := $(GRADER_MODEL)
 test-live:
-	uv run pytest -v tests/test_e2e.py -m live
+	uv run pytest -v tests/e2e/test_e2e.py -m live
 
 ## lint: ruff check + format check
 lint:

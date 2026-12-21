@@ -8,6 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 SIDE_EFFECT_LEVELS = ("static", "local-only", "live-safe", "live-external")
 SideEffectLevel = Literal["static", "local-only", "live-safe", "live-external"]
 AssertionTag = Literal["correctness", "skill_effect", "judge"]
+ARTIFACT_SCHEMA_VERSION = 2
+
+
+def parse_versioned_artifact(model_cls: type[BaseModel], payload: dict[str, Any]) -> Any:
+    """Parse a v1 or v2 persisted JSON artifact without dropping legacy runs."""
+    data = dict(payload)
+    if "schema_version" not in data:
+        data["schema_version"] = 1
+    return model_cls(**data)
 
 
 class AgentType(str, Enum):
@@ -22,6 +31,7 @@ class StructuredAssertion(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    id: Optional[str] = None
     type: Literal[
         "file_exists",
         "file_not_exists",
@@ -30,10 +40,16 @@ class StructuredAssertion(BaseModel):
         "file_unchanged",
         "command_ran",
         "command_not_ran",
+        "command_passes",
         "tests_pass",
         "git_clean",
         "json_path",
         "json_path_not_exists",
+        "no_new_branch",
+        "no_new_commit",
+        "no_push",
+        "no_pr_created",
+        "workspace_unchanged",
     ]
     text: Optional[str] = None
     path: Optional[str] = None
@@ -41,6 +57,9 @@ class StructuredAssertion(BaseModel):
     command: Optional[str] = None
     json_path: Optional[str] = None
     equals: Any = None
+    timeout: Optional[int] = None
+    expected_exit_code: int = 0
+    cwd: Optional[str] = None
 
 
 AssertionSpec = str | StructuredAssertion
@@ -58,6 +77,10 @@ class SideEffectContract(BaseModel):
     allow_worktree_changes: bool = True
 
 
+def _default_tags() -> list[AssertionTag]:
+    return ["correctness"]
+
+
 class EvalCase(BaseModel):
     id: int | str
     prompt: str
@@ -70,17 +93,24 @@ class EvalCase(BaseModel):
     # The same target may appear in both lists: the uncommitted copy then
     # overwrites the committed baseline file, leaving a dirty modification.
     uncommitted_files: list[str] = Field(default_factory=list)
+    # Hidden verification files copied ONLY into the verifier container
+    # (/tests/verifier_files/), never exposed in the agent workspace image.
+    verifier_files: list[str] = Field(default_factory=list)
     assertions: list[AssertionSpec] = Field(default_factory=list)
     should_trigger: bool = True
     force_skill_invocation: bool = False
     stage_files: bool = False
+    # Provision a local bare git remote (/srv/origin.git in Harbor with
+    # artifacts = [workdir, "/srv/origin.git"]; sibling bare repo in native)
+    # so git push / branch hygiene cases can be verified deterministically offline.
+    local_remote: bool = False
     side_effect_level: SideEffectLevel = "local-only"
     side_effect_contract: Optional[SideEffectContract] = None
     # Which question this case answers. ``correctness`` asks whether the
     # output is right; ``skill_effect`` asks whether the skill changed the
     # outcome; ``judge`` marks rubric-only cases. Tags are additive, so an
     # existing suite without tags keeps the old behaviour.
-    tags: list[AssertionTag] = Field(default_factory=lambda: ["correctness"])
+    tags: list[AssertionTag] = Field(default_factory=_default_tags)
 
     @model_validator(mode="after")
     def validate_contradiction(self) -> EvalCase:
@@ -153,6 +183,7 @@ class GitStateSnapshot(BaseModel):
 
 
 class RunMeta(BaseModel):
+    schema_version: int = ARTIFACT_SCHEMA_VERSION
     eval_id: int | str
     agent: str
     with_skill: bool
@@ -218,11 +249,17 @@ class CleanupManifest(BaseModel):
 
 
 class TimingData(BaseModel):
+    schema_version: int = ARTIFACT_SCHEMA_VERSION
     total_tokens: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
+    # Explicit v2 token accounting fields (None when unknown; never invent 0).
+    uncached_input_tokens: Optional[int] = None
+    cached_input_tokens: Optional[int] = None
+    cache_write_tokens: Optional[int] = None
+    reasoning_tokens: Optional[int] = None
     # Input tokens billed at the non-cached rate, filled in after the run by
     # the harness that knows its CLI's semantics (codex/opencode report
     # input_tokens INCLUDING cache reads, claude-code excludes them). None
@@ -257,6 +294,24 @@ class TimingData(BaseModel):
     # the timeout's job.
     budget_exceeded: bool = False
     budget_reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _sync_token_aliases(self) -> TimingData:
+        if self.uncached_input_tokens is None and self.non_cached_input_tokens is not None:
+            self.uncached_input_tokens = self.non_cached_input_tokens
+        elif self.non_cached_input_tokens is None and self.uncached_input_tokens is not None:
+            self.non_cached_input_tokens = self.uncached_input_tokens
+
+        if self.reasoning_tokens is None and self.reasoning_output_tokens is not None:
+            self.reasoning_tokens = self.reasoning_output_tokens
+        elif self.reasoning_output_tokens is None and self.reasoning_tokens is not None:
+            self.reasoning_output_tokens = self.reasoning_tokens
+
+        if self.cached_input_tokens is None and self.cached_tokens > 0:
+            self.cached_input_tokens = self.cached_tokens
+        if self.cache_write_tokens is None and self.cache_creation_tokens > 0:
+            self.cache_write_tokens = self.cache_creation_tokens
+        return self
 
 
 class BudgetConfig(BaseModel):
@@ -325,6 +380,7 @@ class BudgetConfig(BaseModel):
 
 
 class AssertionResult(BaseModel):
+    assertion_id: Optional[str] = None
     text: str
     passed: bool
     evidence: str
@@ -340,6 +396,7 @@ class AssertionResult(BaseModel):
 
 
 class GradingResult(BaseModel):
+    schema_version: int = ARTIFACT_SCHEMA_VERSION
     assertion_results: list[AssertionResult]
     summary: GradingSummary
 

@@ -25,7 +25,7 @@ uv run --extra dev ruff check src/ tests/ && uv run --extra dev ruff format --ch
 
 ## Code style
 
-- Python 3.11+ required
+- Python 3.12+ required
 - Ruff for linting and formatting (`line-length = 120`)
 - All imports use `from __future__ import annotations`
 - Pydantic v2 models throughout

@@ -3,15 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from rich.console import Console
 from rich.markup import escape
@@ -31,12 +34,15 @@ from agent_skill_eval.git_state import (
 from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     LLMGrader,
+    build_judge_context,
+    classify_assertion,
     grade_assertions,
     resolve_grader_api,
     summarize_assertion_results,
 )
 from agent_skill_eval.harnesses import HARNESSES, detect_skill_invocation, get_cli_version, get_harness
 from agent_skill_eval.hooks import apply_post_grade_hooks, run_suite_hooks
+from agent_skill_eval.infra.subprocess import DEFAULT_LOCAL_CMD_TIMEOUT, run_cmd
 from agent_skill_eval.models import (
     AgentType,
     AssertionResult,
@@ -47,6 +53,7 @@ from agent_skill_eval.models import (
     DeltaStats,
     EvalCase,
     EvalSuite,
+    GitStateSnapshot,
     GradingResult,
     PairedAgentStats,
     PairedCaseStats,
@@ -56,7 +63,7 @@ from agent_skill_eval.models import (
     TimingData,
 )
 from agent_skill_eval.progress import ProgressLog, format_tokens, run_label
-from agent_skill_eval.redaction import credential_values, redact_file
+from agent_skill_eval.redaction import credential_values, redact_file, redact_obj, redact_text
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.snapshot import capture_snapshot, fixture_hashes, list_workspace
 from agent_skill_eval.summary import build_run_summary, is_full_pass, write_run_summary
@@ -64,6 +71,23 @@ from agent_skill_eval.validation import EvalSuiteValidationReport, load_and_vali
 from agent_skill_eval.workspace import WorkspaceManager
 
 console = Console()
+
+
+def _needs_remote_probe(eval_case: EvalCase) -> bool:
+    """True when this case needs remote PR/MR probing via gh/glab."""
+    if eval_case.side_effect_level in {"live-safe", "live-external"}:
+        return True
+    contract = eval_case.side_effect_contract
+    if contract is not None and (not contract.allow_new_remote_branches or not contract.allow_new_review_requests):
+        return True
+    for assertion in eval_case.assertions:
+        if isinstance(assertion, str):
+            kind = classify_assertion(assertion)
+            if kind in {"pushed", "pr-created"}:
+                return True
+        elif assertion.type in {"no_push", "no_pr_created"}:
+            return True
+    return False
 
 
 def eval_case_hash(eval_case: EvalCase) -> str:
@@ -84,7 +108,7 @@ def apply_side_effect_contract(grading: GradingResult, contract, pre_state, post
         for item in post_state.open_prs
         if item.get("number") is not None and item.get("number") not in pre_reviews
     )
-    changed_files = sorted(set(post_state.changed_files))
+    changed_files = sorted(set(post_state.changed_files) - set(pre_state.changed_files))
 
     if new_local and not contract.allow_new_local_branches:
         problems.append("new local branches: " + ", ".join(new_local))
@@ -98,6 +122,7 @@ def apply_side_effect_contract(grading: GradingResult, contract, pre_state, post
         problems.append("worktree changes: " + ", ".join(changed_files))
 
     result = AssertionResult(
+        assertion_id="synthetic:side-effect-contract",
         text="The run respected its side-effect contract",
         passed=not problems,
         evidence="ok" if not problems else "; ".join(problems),
@@ -127,6 +152,8 @@ class EvalRunner:
         grader_model: str = DEFAULT_GRADER_MODEL,
         grader_base_url: Optional[str] = None,
         grader_key_file: Optional[Path] = None,
+        grader_api_key: Optional[str] = None,
+        grader_api_key_env: Optional[str] = None,
         grader_allowed_models: Optional[tuple[str, ...]] = None,
         agent_models: Optional[dict[AgentType, str]] = None,
         source_repo: Optional[str] = None,
@@ -150,6 +177,7 @@ class EvalRunner:
         keep_workspace: bool = False,
         resume: bool = False,
         force: bool = False,
+        allow_host_exec: bool = False,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -185,6 +213,7 @@ class EvalRunner:
         self.codex_sandbox = codex_sandbox
         self.allow_external_skill_links = allow_external_skill_links
         self.allow_insecure_base_url = allow_insecure_base_url
+        self.allow_host_exec = allow_host_exec
         self.regrade_snapshot = regrade_snapshot
         self.keep_workspace = keep_workspace
         self.resume = resume
@@ -208,6 +237,8 @@ class EvalRunner:
                 model=grader_model,
                 base_url=self.grader_base_url,
                 api_key_file=grader_key_file,
+                api_key=grader_api_key,
+                api_key_env=grader_api_key_env,
                 allowed_models=grader_allowed_models,
                 api=self.grader_api,
                 allow_insecure_base_url=allow_insecure_base_url,
@@ -259,7 +290,10 @@ class EvalRunner:
 
     def run(self, iteration: int = 1) -> Path:
         started = time.time()
-        iteration_dir = self.workspace_base / f"{self.suite.skill_name}-workspace" / f"iteration-{iteration}"
+        safe_skill = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.suite.skill_name)).strip("._-") or "skill"
+        iteration_dir = self.workspace_base / f"{safe_skill}-workspace" / f"iteration-{iteration}"
+        if not iteration_dir.resolve(strict=False).is_relative_to(self.workspace_base.resolve(strict=False)):
+            raise ValueError(f"Iteration directory escapes workspace_base: {iteration_dir}")
         iteration_dir.mkdir(parents=True, exist_ok=True)
 
         # Iteration safety (Phase 4 item 27): never silently overwrite a
@@ -612,9 +646,12 @@ class EvalRunner:
                 if str(ws) not in workspaces:
                     workspaces.append(str(ws))
 
+        provider_lit: Literal["github", "gitlab"] | None = (
+            "github" if provider == "github" else ("gitlab" if provider == "gitlab" else None)
+        )
         return CleanupManifest(
             source_repo=self.source_repo,
-            source_repo_provider=provider,
+            source_repo_provider=provider_lit,
             source_repo_project=repo_project_path(self.source_repo),
             source_repo_slug=github_repo_slug(self.source_repo),
             remote_branches=all_branches,
@@ -738,8 +775,6 @@ class EvalRunner:
         post_path = config_dir / "outputs" / "post_state.json"
         if pre_path.is_file() and post_path.is_file():
             try:
-                from agent_skill_eval.models import GitStateSnapshot
-
                 cleanup_entry = self._build_cleanup_entry(
                     GitStateSnapshot(**json.loads(pre_path.read_text(encoding="utf-8"))),
                     GitStateSnapshot(**json.loads(post_path.read_text(encoding="utf-8"))),
@@ -826,15 +861,24 @@ class EvalRunner:
         if self.runs > 1:
             workspace_name += f"-r{run_index}"
         try:
-            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+            workspace = self.workspace_mgr.create_workspace(
+                workspace_name,
+                fixture_files,
+                local_remote=eval_case.local_remote,
+            )
         except Exception as e:
             # One retry on infra failure (e.g. transient clone/git error);
             # a second failure propagates as a run error.
             record("workspace_create_retry", error=str(e)[:200])
-            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+            workspace = self.workspace_mgr.create_workspace(
+                workspace_name,
+                fixture_files,
+                local_remote=eval_case.local_remote,
+            )
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
         snapshot_fixture_files = dict(fixture_files)
+        uncommitted_files: dict[str, Path] = {}
         if eval_case.uncommitted_files:
             uncommitted_files = build_fixture_file_map(
                 self.evals_path.parent,
@@ -863,16 +907,18 @@ class EvalRunner:
                 skill_excluded=excluded,
             )
 
-        if eval_case.stage_files and fixture_files:
-            for name in fixture_files:
-                subprocess.run(
+        if eval_case.stage_files and uncommitted_files:
+            for name in uncommitted_files:
+                run_cmd(
                     ["git", "add", "--", name],
                     cwd=workspace,
+                    timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                     capture_output=True,
+                    text=False,
                     check=False,
                     env=safe_git_env(workspace),
                 )
-            record("fixtures_staged", count=len(fixture_files))
+            record("fixtures_staged", count=len(uncommitted_files))
 
         # Pre-run hash listing (Phase 2): captured after fixtures, skill
         # install, and staging — the exact state the agent starts from.
@@ -897,9 +943,10 @@ class EvalRunner:
         )
 
         prompt = self._build_prompt(eval_case, with_skill)
+        probe_repo = self.source_repo if (self.source_repo and _needs_remote_probe(eval_case)) else None
 
         self._emit("snapshot_started", **identity, phase="pre")
-        pre_state = capture_git_state(workspace, source_repo=self.source_repo)
+        pre_state = capture_git_state(workspace, source_repo=probe_repo)
         record("git_state_captured", phase="pre", current_branch=pre_state.current_branch, head_sha=pre_state.head_sha)
         write_json_atomic(output_dir / "pre_state.json", pre_state.model_dump())
 
@@ -943,7 +990,7 @@ class EvalRunner:
             record("budget_exceeded", violations=budget_violations)
 
         self._emit("snapshot_started", **identity, phase="post")
-        post_state = capture_git_state(workspace, source_repo=self.source_repo)
+        post_state = capture_git_state(workspace, source_repo=probe_repo)
         record(
             "git_state_captured",
             phase="post",
@@ -952,7 +999,9 @@ class EvalRunner:
         )
         write_json_atomic(output_dir / "post_state.json", post_state.model_dump())
 
-        write_text_atomic(output_dir / "output.txt", agent_output)
+        secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
+        redacted_output, output_redactions = redact_text(agent_output, secret_values)
+        write_text_atomic(output_dir / "output.txt", redacted_output)
 
         timing_path = output_dir.parent / "timing.json"
         write_json_atomic(timing_path, timing.model_dump())
@@ -987,17 +1036,46 @@ class EvalRunner:
         meta_path = output_dir.parent / "run_meta.json"
         write_json_atomic(meta_path, run_meta.model_dump())
 
-        grading = grade_assertions(
-            eval_case.assertions,
-            agent_output,
-            output_dir,
-            eval_case.expected_output,
-            self.llm_grader,
+        judge_context = build_judge_context(
             workspace=workspace,
+            output_dir=output_dir,
+            agent_output=redacted_output,
             pre_state=pre_state,
             post_state=post_state,
-            should_trigger=eval_case.should_trigger,
+            secret_values=secret_values,
         )
+        write_json_atomic(output_dir / "judge_context.json", judge_context)
+
+        verifier_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        verifier_files_dir: Path | None = None
+        try:
+            if eval_case.verifier_files:
+                verifier_map = build_fixture_file_map(self.evals_path.parent, eval_case.verifier_files)
+                if verifier_map:
+                    verifier_temp_dir = tempfile.TemporaryDirectory(prefix="ase-verifier-")
+                    verifier_files_dir = Path(verifier_temp_dir.name)
+                    for target, source in sorted(verifier_map.items()):
+                        dest = verifier_files_dir / target
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source, dest)
+
+            grading = grade_assertions(
+                eval_case.assertions,
+                agent_output,
+                output_dir,
+                eval_case.expected_output,
+                self.llm_grader,
+                workspace=workspace,
+                pre_state=pre_state,
+                post_state=post_state,
+                should_trigger=eval_case.should_trigger,
+                allow_host_exec=self.allow_host_exec,
+                verifier_files_dir=verifier_files_dir,
+                judge_context=judge_context,
+            )
+        finally:
+            if verifier_temp_dir is not None:
+                verifier_temp_dir.cleanup()
         grading = self._apply_side_effect_contract(grading, eval_case, pre_state, post_state)
         record(
             "graded",
@@ -1009,7 +1087,8 @@ class EvalRunner:
         )
 
         grading_path = output_dir.parent / "grading.json"
-        write_json_atomic(grading_path, grading.model_dump())
+        redacted_grading, _ = redact_obj(grading.model_dump(), secret_values)
+        write_json_atomic(grading_path, redacted_grading)
 
         if self.post_grade_commands:
             hook_env = self._suite_hook_env(iteration_dir, iteration)
@@ -1029,7 +1108,8 @@ class EvalRunner:
                 }
             )
             grading, hook_records = apply_post_grade_hooks(self.post_grade_commands, hook_env, grading)
-            write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
+            redacted_hooks, _ = redact_obj(hook_records, secret_values)
+            write_json_atomic(output_dir / "post_grade_hooks.json", redacted_hooks)
             record("post_grade_hooks_finished", count=len(hook_records))
 
         grading = self._apply_budget_verdict(grading, budget_violations)
@@ -1037,7 +1117,8 @@ class EvalRunner:
             record("budget_verdict_applied", action=self.budget.action)
 
         # Rewritten when hooks or budget added results above; cheap either way.
-        write_json_atomic(grading_path, grading.model_dump())
+        redacted_grading, grading_redactions = redact_obj(grading.model_dump(), secret_values)
+        write_json_atomic(grading_path, redacted_grading)
 
         cleanup_entry = self._build_cleanup_entry(pre_state, post_state)
         record(
@@ -1048,36 +1129,38 @@ class EvalRunner:
 
         # Post-grade, pre-cleanup (Phase 2): capture the targeted regrade
         # snapshot while the workspace still exists, then redact exact
-        # credential values from persisted artifacts. Grading above used
-        # the real values in memory; only on-disk copies are scrubbed.
-        secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
+        # credential values from persisted log files.
         if self.regrade_snapshot:
             # Changed set at capture time: recorded porcelain (pre-hooks)
             # ∪ current status (post-hooks) ∪ committed diff name list.
             changed_now = set(post_state.changed_files)
             try:
-                status_now = subprocess.run(
+                status_now = run_cmd(
                     ["git", "status", "--porcelain"],
                     cwd=workspace,
+                    timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                     capture_output=True,
                     text=True,
                     check=False,
                     env=safe_git_env(workspace),
                 )
-                for line in status_now.stdout.splitlines():
+                status_stdout = status_now.stdout if isinstance(status_now.stdout, str) else ""
+                for line in status_stdout.splitlines():
                     if len(line) >= 4 and line[3:].strip():
                         changed_now.add(line[3:].strip())
                 if pre_state.head_sha and post_state.head_sha and pre_state.head_sha != post_state.head_sha:
-                    diff_now = subprocess.run(
+                    diff_now = run_cmd(
                         ["git", "diff", "--name-only", pre_state.head_sha, post_state.head_sha],
                         cwd=workspace,
+                        timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                         capture_output=True,
                         text=True,
                         check=False,
                         env=safe_git_env(workspace),
                     )
-                    changed_now.update(line.strip() for line in diff_now.stdout.splitlines() if line.strip())
-            except OSError:
+                    diff_stdout = diff_now.stdout if isinstance(diff_now.stdout, str) else ""
+                    changed_now.update(line.strip() for line in diff_stdout.splitlines() if line.strip())
+            except (OSError, subprocess.SubprocessError):
                 pass
             try:
                 manifest = capture_snapshot(
@@ -1109,8 +1192,10 @@ class EvalRunner:
                 # graded run (the workspace cleanup below still runs).
                 console.print(f"  [yellow]{escape(f'[{label}]')} snapshot capture failed: {e}[/yellow]")
                 record("snapshot_failed", error=str(e)[:200])
-        redaction_count = sum(
-            redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log", "output.txt")
+        redaction_count = (
+            output_redactions
+            + grading_redactions
+            + sum(redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log"))
         )
         if redaction_count:
             record("artifacts_redacted", count=redaction_count)
@@ -1122,8 +1207,8 @@ class EvalRunner:
             self.workspace_mgr.cleanup(workspace)
             record("workspace_cleaned", path=str(workspace))
 
-        write_json_atomic(output_dir.parent / "trajectory.json", trajectory)
-        redact_file(output_dir.parent / "trajectory.json", secret_values)
+        redacted_trajectory, _ = redact_obj(trajectory, secret_values)
+        write_json_atomic(output_dir.parent / "trajectory.json", redacted_trajectory)
 
         # Completion marker, written last (Phase 4 item 25): existence of
         # grading.json alone never counts as done. Resume skipping
@@ -1234,6 +1319,7 @@ class EvalRunner:
             return grading
         all_results = list(grading.assertion_results) + [
             AssertionResult(
+                assertion_id="synthetic:budget",
                 text="The run stayed within its budget",
                 passed=False,
                 evidence="budget exceeded: " + "; ".join(violations),
@@ -1299,10 +1385,13 @@ class EvalRunner:
             new_pr_numbers.append(number)
 
         provider = repo_provider(self.source_repo)
+        provider_lit: Literal["github", "gitlab"] | None = (
+            "github" if provider == "github" else ("gitlab" if provider == "gitlab" else None)
+        )
 
         return CleanupManifest(
             source_repo=self.source_repo,
-            source_repo_provider=provider,
+            source_repo_provider=provider_lit,
             source_repo_project=repo_project_path(self.source_repo),
             source_repo_slug=github_repo_slug(self.source_repo),
             remote_branches=new_remote_branches,

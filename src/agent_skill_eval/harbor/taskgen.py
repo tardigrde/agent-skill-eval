@@ -15,6 +15,7 @@ from agent_skill_eval.harbor.models import HarborBaseline, HarborCase
 from agent_skill_eval.models import AssertionSpec, EvalCase
 
 VERIFIER_PYDANTIC_VERSION = "2.13.4"
+VERIFIER_PYTEST_VERSION = "8.3.5"
 LIVE_HOSTS = ("github.com", "api.github.com")
 _BASE_PACKAGES = "git ca-certificates curl bash"
 
@@ -58,10 +59,12 @@ def render_task_toml(
     workdir: str,
     task_version: str,
     live: bool,
+    local_remote: bool = False,
 ) -> str:
+    artifacts = [workdir, "/srv/origin.git"] if local_remote else [workdir]
     lines = [
         'schema_version = "1.4"',
-        f"artifacts = {toml_list([workdir])}",
+        f"artifacts = {toml_list(artifacts)}",
         "",
         "[task]",
         f"name = {toml_string('skill-eval/' + task_name)}",
@@ -117,20 +120,36 @@ def render_environment_dockerfile(
     base_image: str,
     workdir: str,
     has_fixtures: bool,
+    has_uncommitted: bool = False,
+    stage_files: bool = False,
+    prebuilt_base: bool = False,
+    local_remote: bool = False,
 ) -> str:
-    lines = [
-        f"FROM {base_image}",
-        "",
-        "RUN if command -v apt-get >/dev/null 2>&1; then \\",
-        f"      apt-get update && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
-        "      && rm -rf /var/lib/apt/lists/*; \\",
-        "    elif command -v apk >/dev/null 2>&1; then \\",
-        f"      apk add --no-cache {_BASE_PACKAGES}; \\",
-        "    fi",
-        "",
-        f"RUN mkdir -p {workdir}",
-        f"WORKDIR {workdir}",
-    ]
+    lines = [f"FROM {base_image}"]
+    if not prebuilt_base:
+        lines.extend(
+            [
+                "",
+                "RUN if command -v apt-get >/dev/null 2>&1; then \\",
+                f"      apt-get update && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
+                "      && rm -rf /var/lib/apt/lists/*; \\",
+                "    elif command -v apk >/dev/null 2>&1; then \\",
+                f"      apk add --no-cache {_BASE_PACKAGES}; \\",
+                "    fi \\",
+                "    && git config --system safe.directory '*' \\",
+                (
+                    "    && if command -v pip >/dev/null 2>&1; then "
+                    f"pip install --no-cache-dir pytest=={VERIFIER_PYTEST_VERSION}; fi"
+                ),
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            f"RUN mkdir -p {workdir}",
+            f"WORKDIR {workdir}",
+        ]
+    )
     if has_fixtures:
         lines.extend(["", f"COPY fixtures/ {workdir}/"])
     lines.extend(
@@ -147,19 +166,43 @@ def render_environment_dockerfile(
             f"    && git -C {workdir} rev-parse HEAD > {workdir}/.git/eval-baseline",
         ]
     )
+    if local_remote:
+        lines.extend(
+            [
+                "",
+                "RUN git init --bare -q /srv/origin.git \\",
+                f"    && git -C {workdir} remote add origin /srv/origin.git \\",
+                f"    && git -C {workdir} push -q -u origin main",
+            ]
+        )
+    if has_uncommitted:
+        lines.extend(["", f"COPY uncommitted/ {workdir}/"])
+        if stage_files:
+            lines.append(f"RUN git -C {workdir} add -A")
     return "\n".join(lines) + "\n"
 
 
-def render_tests_dockerfile(*, workdir: str) -> str:
+def render_tests_dockerfile(*, workdir: str, prebuilt_verifier_image: str | None = None) -> str:
+    if prebuilt_verifier_image:
+        return "\n".join(
+            [
+                f"FROM {prebuilt_verifier_image}",
+                "",
+                f"WORKDIR {workdir}",
+                "COPY . /tests/",
+                "",
+            ]
+        )
     return "\n".join(
         [
             "FROM python:3.12-slim",
             "",
             "RUN apt-get update \\",
             f"    && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
-            "    && rm -rf /var/lib/apt/lists/*",
+            "    && rm -rf /var/lib/apt/lists/* \\",
+            "    && git config --system safe.directory '*'",
             "",
-            f"RUN pip install --no-cache-dir pydantic=={VERIFIER_PYDANTIC_VERSION}",
+            f"RUN pip install --no-cache-dir pydantic=={VERIFIER_PYDANTIC_VERSION} pytest=={VERIFIER_PYTEST_VERSION}",
             "",
             f"WORKDIR {workdir}",
             "COPY . /tests/",
@@ -214,7 +257,12 @@ def render_case_json(
 
 
 def render_baseline_json(baseline: HarborBaseline) -> str:
-    return baseline.model_dump_json(indent=2) + "\n"
+    exclude: set[str] = set()
+    if not baseline.initial_worktree:
+        exclude.add("initial_worktree")
+    if not baseline.initial_staged:
+        exclude.add("initial_staged")
+    return baseline.model_dump_json(indent=2, exclude=exclude or None) + "\n"
 
 
 def render_manifest_json(manifest: Any) -> str:

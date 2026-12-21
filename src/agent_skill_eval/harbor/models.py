@@ -24,6 +24,8 @@ class HarborBaseline(BaseModel):
     branch: str = "main"
     files: list[HarborBaselineFile] = Field(default_factory=list)
     dirs: list[str] = Field(default_factory=list)
+    initial_worktree: list[HarborBaselineFile] = Field(default_factory=list)
+    initial_staged: list[str] = Field(default_factory=list)
 
 
 class HarborCase(BaseModel):

@@ -3,7 +3,7 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $demo-skill skill to do its primary function",
+      "prompt": "Do the primary workflow.",
       "expected_output": "Description of what success looks like",
       "force_skill_invocation": true,
       "side_effect_level": "local-only",

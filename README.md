@@ -31,7 +31,7 @@ This installs `agent-skill-eval` and the short alias `ase`. You can also run it 
 
 You also need the agent CLIs you want to test (`claude`, `codex`, `opencode`), installed and authenticated. For LLM-judge grading you need an `OPENROUTER_API_KEY` or `OPENAI_API_KEY` — or a Responses API key (`RESPONSES_API_*`), see [Grading](docs/grading.md).
 
-The native runner needs Python 3.11+. Harbor needs Python 3.12+ and Docker. On Python 3.11 the `harbor` extra installs nothing, and `--backend harbor` reports a clear error.
+Python 3.12+ is required. The Harbor backend (`--backend harbor`, included via `agent-skill-eval[harbor]`) also requires Docker.
 
 ## Run your first eval
 
@@ -39,19 +39,20 @@ The native runner needs Python 3.11+. Harbor needs Python 3.12+ and Docker. On P
 # 1. See what a repo contains
 agent-skill-eval list
 
-# 2. Check an eval suite before you spend model calls
-agent-skill-eval validate examples/write-release-notes/evals/evals.json
+# 2. Check all eval suites before you spend model calls
+agent-skill-eval validate-all --strict
 
 # 3. Run with and without the skill, three times per case
 agent-skill-eval run \
-  --skill ./skills/write-release-notes \
-  --evals ./examples/write-release-notes/evals/evals.json \
+  --skill ./skills/policy-changelog \
+  --evals ./examples/policy-changelog/evals/evals.json \
   --agent claude-code --agent-model claude-code=haiku \
   --agent codex --agent-model codex=gpt-5-mini \
   --runs 3
 
-# 4. Read the difference, with evidence for every failure
-agent-skill-eval report --workspace ./eval-workspace/write-release-notes-workspace --show-evidence
+# 4. Read the difference and diagnose failures
+agent-skill-eval report --workspace ./eval-workspace/policy-changelog-workspace --show-evidence
+agent-skill-eval diagnose --workspace ./eval-workspace/policy-changelog-workspace
 ```
 
 For isolated numbers you can publish, add `--backend harbor`. The container installs the agent CLI for you. Your host then needs only Docker and the model API key. Full details: [Backends](docs/backends.md).
@@ -71,11 +72,11 @@ Five example skills ship in `skills/`, each with a test suite in `examples/`:
 
 | Skill | What it tests | Grading surface |
 | --- | --- | --- |
-| [`commit-push-pr`](skills/commit-push-pr/SKILL.md) | Full git workflow: branch, commit, push, PR | Deterministic state-diff checks. Needs a `--source-repo` |
-| [`fix-failing-tests`](skills/fix-failing-tests/SKILL.md) | Run tests, fix the bugs, re-run until green | Deterministic + file checks. Fully offline |
-| [`write-release-notes`](skills/write-release-notes/SKILL.md) | Group a commit history into release notes, invent nothing | LLM rubric. Fully offline |
-| [`validate-config`](skills/validate-config/SKILL.md) | Run the skill's own `scripts/` and read its `references/` | Command + file + content checks. Fully offline |
-| [`review-diff`](skills/review-diff/SKILL.md) | Review a diff, find planted bugs, flag no decoys, change nothing | Chat output + LLM rubric. Fully offline |
+| [`commit-push-pr`](skills/commit-push-pr/SKILL.md) | Git workflow: branch, conventional commit, push hygiene | Deterministic local bare remote (`/srv/origin.git`). Fully offline |
+| [`debug-regression`](skills/debug-regression/SKILL.md) | Multi-module billing regressions without touching tests | Public + hidden `verifier_files` pytest checks. Fully offline |
+| [`policy-changelog`](skills/policy-changelog/SKILL.md) | Semver calculation, CVE preservation, internal-ID redaction | Deterministic policy checks + LLM rubric. Fully offline |
+| [`validate-config`](skills/validate-config/SKILL.md) | Run bundled `scripts/` and apply `references/` rules (8 cases) | Command + file + edge-case content checks. Fully offline |
+| [`security-pr-review`](skills/security-pr-review/SKILL.md) | Read-only security audit with real flaws + clean decoys | Structured JSON precision/recall + LLM rubric. Fully offline |
 
 ## Documentation
 

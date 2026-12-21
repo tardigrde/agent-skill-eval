@@ -12,7 +12,9 @@ from typing import Optional
 
 from agent_skill_eval.atomic import write_text_atomic
 from agent_skill_eval.git_state import safe_git_env
+from agent_skill_eval.graders import validate_base_url
 from agent_skill_eval.models import AgentType, TimingData
+from agent_skill_eval.openrouter import reconcile_claude_cost
 
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_RETRIES = 1
@@ -107,19 +109,21 @@ def detect_skill_invocation(
                 continue
             if not isinstance(event, dict):
                 continue
-            part = event.get("part") if isinstance(event.get("part"), dict) else {}
+            raw_part = event.get("part")
+            part: dict = raw_part if isinstance(raw_part, dict) else {}
             if event.get("type") not in {"tool_use", "tool"} and part.get("type") not in {"tool", "tool_use"}:
                 continue
             saw_tool_event = True
-            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            raw_state = part.get("state")
+            state: dict = raw_state if isinstance(raw_state, dict) else {}
             if str(state.get("status", "")).lower() in {"error", "failed"} or state.get("error"):
                 # A failed call (for example "Unable to load skill pdf" in the
                 # no-skill arm) did not load anything.
                 continue
             tool = str(part.get("tool") or part.get("tool_name") or part.get("name") or event.get("tool") or "")
             tool_input = part.get("input", event.get("input"))
-            if tool_input is None and isinstance(part.get("state"), dict):
-                tool_input = part["state"].get("input")
+            if tool_input is None and state:
+                tool_input = state.get("input")
             strings = _iter_strings(tool_input)
             if tool.lower() == "skill":
                 if not strings or any(skill_name.lower() in text.lower() for text in strings):
@@ -138,7 +142,8 @@ def detect_skill_invocation(
                 continue
             if not isinstance(event, dict):
                 continue
-            item = event.get("item") if isinstance(event.get("item"), dict) else {}
+            raw_item = event.get("item")
+            item: dict = raw_item if isinstance(raw_item, dict) else {}
             for obj in (event, item):
                 if obj.get("type") == "command_execution":
                     command = str(obj.get("command") or "")
@@ -157,8 +162,41 @@ def detect_skill_invocation(
         return None, "codex log has no structured skill-read event"
 
     if agent_type == AgentType.CLAUDE_CODE:
+        saw_stream_events = False
+        saw_tool_event = False
+        for line in stdout.splitlines():
+            clean = strip_terminal_escapes(line).strip()
+            if not clean:
+                continue
+            try:
+                event = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            etype = event.get("type")
+            if etype in {"system", "assistant", "user", "result"}:
+                saw_stream_events = True
+            raw_message = event.get("message")
+            message: dict = raw_message if isinstance(raw_message, dict) else {}
+            raw_content = message.get("content")
+            content: list = raw_content if isinstance(raw_content, list) else []
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                saw_tool_event = True
+                tool_name = str(block.get("name") or "")
+                tool_input = block.get("input") or {}
+                strings = _iter_strings(tool_input)
+                if tool_name.lower() == "skill":
+                    if not strings or any(skill_name.lower() in text.lower() for text in strings):
+                        return True, f"claude-code tool 'Skill' invoked {skill_name}"
+                if any(_mentions_skill(text, markers) for text in strings):
+                    return True, f"claude-code tool '{tool_name or 'tool'}' read the installed SKILL.md"
         if _mentions_skill(stdout + "\n" + stderr, markers):
             return True, "installed SKILL.md path appears in claude-code logs"
+        if saw_tool_event or saw_stream_events:
+            return False, "claude-code stream-json events present, but none invoked the skill"
         return None, "claude-code JSON output exposes no tool-call events"
 
     return None, "skill invocation detection is unavailable for this harness"
@@ -194,8 +232,6 @@ class AgentHarness(ABC):
         if isinstance(base_url, str):
             base_url = base_url.strip() or None
         if base_url:
-            from agent_skill_eval.graders import validate_base_url
-
             validate_base_url(base_url, allow_insecure=allow_insecure_base_url, what="harness base URL")
         self.workspace = workspace
         self.model = model
@@ -203,8 +239,6 @@ class AgentHarness(ABC):
         # An inherited env URL for this harness is just as credential-bearing
         # as the explicit parameter; validate the effective value too.
         if self.base_url_env and not base_url:
-            from agent_skill_eval.graders import validate_base_url
-
             inherited = os.environ.get(self.base_url_env)
             if inherited:
                 validate_base_url(
@@ -499,7 +533,8 @@ class ClaudeCodeHarness(AgentHarness):
             "claude",
             "-p",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--dangerously-skip-permissions",
         ]
         if self.model:
@@ -509,26 +544,67 @@ class ClaudeCodeHarness(AgentHarness):
 
     def parse_output(self, stdout: str, stderr: str) -> tuple[str, TimingData]:
         timing = TimingData()
-        final_text = ""
+        assistant_texts: list[str] = []
+        result_text: Optional[str] = None
+        parsed_any_event = False
+        saw_result_usage = False
 
-        try:
-            data = json.loads(stdout)
-            if isinstance(data, dict):
-                final_text = data.get("result", "")
-                usage = data.get("usage", {})
-                timing.input_tokens = usage.get("input_tokens", 0)
-                timing.output_tokens = usage.get("output_tokens", 0)
-                timing.cached_tokens = usage.get("cache_read_input_tokens", 0)
-                timing.cache_creation_tokens = usage.get("cache_creation_input_tokens", 0)
-                raw_cost = data.get("total_cost_usd")
-                timing.cost_usd = float(raw_cost) if raw_cost is not None else None
-                timing.total_tokens = timing.input_tokens + timing.output_tokens
-                duration_s = data.get("duration_ms", 0)
-                if duration_s:
-                    timing.duration_ms = duration_s
-        except json.JSONDecodeError:
-            final_text = stdout
+        # Parse JSONL stream-json frames first (also accepts a single JSON object).
+        for raw_line in stdout.splitlines():
+            clean = strip_terminal_escapes(raw_line).strip()
+            if not clean:
+                continue
+            try:
+                event = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            parsed_any_event = True
+            etype = event.get("type")
 
+            if etype == "assistant":
+                raw_msg = event.get("message")
+                message = raw_msg if isinstance(raw_msg, dict) else {}
+                raw_cnt = message.get("content")
+                content = raw_cnt if isinstance(raw_cnt, list) else []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text = str(block.get("text") or "")
+                        if text:
+                            assistant_texts.append(text)
+                usage = message.get("usage")
+                if isinstance(usage, dict) and not saw_result_usage:
+                    timing.input_tokens += int(usage.get("input_tokens") or 0)
+                    timing.output_tokens += int(usage.get("output_tokens") or 0)
+                    timing.cached_tokens += int(usage.get("cache_read_input_tokens") or 0)
+                    timing.cache_creation_tokens += int(usage.get("cache_creation_input_tokens") or 0)
+            elif etype == "result" or ("result" in event and etype is None):
+                if isinstance(event.get("result"), str):
+                    result_text = event["result"]
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    saw_result_usage = True
+                    timing.input_tokens = int(usage.get("input_tokens") or 0)
+                    timing.output_tokens = int(usage.get("output_tokens") or 0)
+                    timing.cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+                    timing.cache_creation_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+                raw_cost = event.get("total_cost_usd")
+                if raw_cost is not None:
+                    timing.cost_usd = float(raw_cost)
+                duration_ms = event.get("duration_ms")
+                if duration_ms:
+                    timing.duration_ms = int(duration_ms)
+
+        if not parsed_any_event:
+            return stdout, timing
+
+        timing.total_tokens = timing.input_tokens + timing.output_tokens
+        if timing.cached_tokens > 0:
+            timing.cached_input_tokens = timing.cached_tokens
+        if timing.cache_creation_tokens > 0:
+            timing.cache_write_tokens = timing.cache_creation_tokens
+        final_text = result_text if result_text is not None else "\n".join(assistant_texts)
         return final_text, timing
 
     def finalize_timing(self, timing: TimingData) -> None:
@@ -545,8 +621,6 @@ class ClaudeCodeHarness(AgentHarness):
         if "openrouter" not in base.lower():
             super().finalize_timing(timing)
             return
-
-        from agent_skill_eval.openrouter import reconcile_claude_cost
 
         reconciled = reconcile_claude_cost(timing, self.model)
         if reconciled is None:

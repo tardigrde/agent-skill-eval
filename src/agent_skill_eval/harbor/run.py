@@ -2,27 +2,32 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
-import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
 from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
+from agent_skill_eval.backends.harbor.images import ensure_cached_images, validate_docker_image
 from agent_skill_eval.git_state import github_repo_slug, repo_project_path, repo_provider
-from agent_skill_eval.graders import resolve_grader_api, validate_base_url
+from agent_skill_eval.graders import LLMGrader, resolve_grader_api, validate_base_url
 from agent_skill_eval.harbor import require_harbor
 from agent_skill_eval.harbor.export import export_suite
 from agent_skill_eval.harbor.importer import import_job
 from agent_skill_eval.harbor.models import HarborExportManifest
 from agent_skill_eval.harbor.remote import snapshot_remote
 from agent_skill_eval.hooks import run_suite_hooks
+from agent_skill_eval.infra.subprocess import DEFAULT_HARBOR_JOB_TIMEOUT, run_cmd
 from agent_skill_eval.models import AgentType, BudgetConfig
+from agent_skill_eval.progress import ProgressLog
 from agent_skill_eval.runner import compute_benchmark
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.summary import build_run_summary, write_run_summary
@@ -57,6 +62,8 @@ class HarborRunOptions:
     grader_model: str = ""
     grader_base_url: Optional[str] = None
     grader_key_file: Optional[Path] = None
+    grader_api_key: Optional[str] = field(default=None, repr=False)
+    grader_api_key_env: Optional[str] = None
     grader_allowed_models: Optional[tuple[str, ...]] = None
     eval_ids: list[str] = field(default_factory=list)
     side_effect_levels: list[str] = field(default_factory=list)
@@ -79,6 +86,8 @@ class HarborRunOptions:
     # host against this repo, before and after the Harbor jobs.
     source_repo: Optional[str] = None
     grader_api: Optional[str] = None
+    grader_concurrency: int = 4
+    use_image_cache: Optional[bool] = None
     allow_external_skill_links: bool = False
     allow_insecure_base_url: bool = False
     force: bool = False
@@ -88,6 +97,7 @@ class HarborRunOptions:
         # grader that runs all agree on the effective API shape. An invalid
         # shape also fails here, before any Harbor job starts.
         self.grader_base_url, self.grader_api = resolve_grader_api(self.grader_api, self.grader_base_url)
+        validate_docker_image(self.base_image)
         validate_base_url(self.grader_base_url, allow_insecure=self.allow_insecure_base_url, what="grader base URL")
         validate_base_url(self.agent_base_url, allow_insecure=self.allow_insecure_base_url, what="harness base URL")
 
@@ -95,6 +105,37 @@ class HarborRunOptions:
 def _slug(value: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-._")
     return slug[:80] or "job"
+
+
+def _job_name(skill_name: str, agent: AgentType, with_skill: bool) -> str:
+    """Build a bounded job name that never truncates the agent or arm suffix."""
+    arm = "with_skill" if with_skill else "without_skill"
+    suffix = f"__{agent.value}__{arm}"
+    max_prefix = max(1, 80 - len(suffix))
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", skill_name).strip("-._")[:max_prefix].rstrip("-._") or "job"
+    return f"{prefix}{suffix}"
+
+
+def _acquire_iteration_lock(iteration_dir: Path) -> Path:
+    iteration_dir.mkdir(parents=True, exist_ok=True)
+    lock = iteration_dir / ".iteration.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError(
+            f"Iteration lock already exists at {lock}; another Harbor run may be writing to this iteration. "
+            "If it is stale, delete the lockfile and retry."
+        ) from None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"pid={os.getpid()} started={datetime.now(timezone.utc).isoformat()}\n")
+    return lock
+
+
+def _release_iteration_lock(lock: Path) -> None:
+    try:
+        lock.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _agent_name(agent: AgentType) -> str:
@@ -202,13 +243,63 @@ def run_harbor(options: HarborRunOptions) -> Path:
             f"Iteration {options.iteration} already has results in {iteration_dir}. "
             "Use --force to overwrite or a new --iteration."
         )
+
+    lock = _acquire_iteration_lock(iteration_dir)
+    try:
+        return _run_harbor_locked(
+            options=options,
+            harbor_bin=harbor_bin,
+            skill_path=skill_path,
+            skill_hash=skill_hash,
+            skill_size=skill_size,
+            skill_name=skill_name,
+            iteration_dir=iteration_dir,
+        )
+    finally:
+        _release_iteration_lock(lock)
+
+
+def _run_harbor_locked(
+    *,
+    options: HarborRunOptions,
+    harbor_bin: str,
+    skill_path: Path,
+    skill_hash: str,
+    skill_size: dict[str, Any],
+    skill_name: str,
+    iteration_dir: Path,
+) -> Path:
     harbor_dir = iteration_dir / "harbor"
     run_id = uuid.uuid4().hex[:8]
-    # Harbor resumes a job directory whose config matches. A repeat run after
-    # a skill or fixture edit must not reuse those trials, so scope the jobs
-    # to this run.
+    # Scope jobs, exports, and configs to this run_id so repeated or parallel
+    # runs never clobber one another or reuse stale Harbor trial caches.
     jobs_dir = (options.jobs_dir or harbor_dir / "jobs") / run_id
-    export_dir = harbor_dir / "tasks-export"
+    export_dir = harbor_dir / "exports" / run_id
+    configs_dir = harbor_dir / "configs" / run_id
+
+    progress = ProgressLog(iteration_dir / "progress.jsonl", append=False)
+    progress.emit(
+        "suite_started",
+        backend="harbor",
+        skill_name=skill_name,
+        iteration=options.iteration,
+        run_id=run_id,
+        agents=[agent.value for agent in options.agents],
+    )
+
+    # Auto-enable cached shared Docker base images for real `harbor` binaries
+    # unless explicitly disabled; custom fake binaries in unit tests stay fast
+    # unless `use_image_cache=True` is requested explicitly.
+    enable_cache = options.use_image_cache if options.use_image_cache is not None else Path(harbor_bin).name == "harbor"
+    prebuilt_env_image: str | None = None
+    prebuilt_verifier_image: str | None = None
+    if enable_cache:
+        prebuilt_env_image, prebuilt_verifier_image = ensure_cached_images(options.base_image)
+        progress.emit(
+            "harbor_images_ready",
+            env_image=prebuilt_env_image,
+            verifier_image=prebuilt_verifier_image,
+        )
 
     manifest: HarborExportManifest = export_suite(
         evals_path=options.evals_path,
@@ -221,10 +312,15 @@ def run_harbor(options: HarborRunOptions) -> Path:
         side_effect_levels=options.side_effect_levels,
         force=True,
         allow_external_skill_links=options.allow_external_skill_links,
+        prebuilt_env_image=prebuilt_env_image,
+        prebuilt_verifier_image=prebuilt_verifier_image,
     )
     tasks_dir = export_dir / "tasks"
-    configs_dir = harbor_dir / "configs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        jobs_dir.chmod(0o700)
+    except OSError:
+        pass
 
     suite, _report = load_and_validate_suite(
         options.evals_path,
@@ -281,6 +377,12 @@ def run_harbor(options: HarborRunOptions) -> Path:
     expected_identity: dict[str, dict] = {}
     failed_jobs: list[str] = []
 
+    has_live_remote = bool(options.source_repo) or any(
+        case.side_effect_level in {"live-safe", "live-external"} for case in manifest.cases
+    )
+
+    job_specs: list[dict[str, Any]] = []
+    cases_by_id = {case.case_id: case for case in manifest.cases}
     for agent in options.agents:
         model = options.agent_models.get(agent)
         arms = [True, False] if options.with_baseline else [True]
@@ -288,29 +390,8 @@ def run_harbor(options: HarborRunOptions) -> Path:
             task_names = _arm_task_names(manifest, with_skill)
             if not task_names:
                 continue
-            arm = "with_skill" if with_skill else "without_skill"
-            job_name = _slug(f"{skill_name}__{agent.value}__{arm}")
-            config = _job_config(
-                job_name=job_name,
-                jobs_dir=jobs_dir,
-                tasks_dir=tasks_dir,
-                task_names=task_names,
-                agent=agent,
-                model=model,
-                with_skill=with_skill,
-                skill_path=skill_path,
-                runs=options.runs,
-                concurrency=options.concurrency,
-                base_url=options.agent_base_url,
-                api_key_name=options.agent_api_key_name,
-                reasoning_effort=options.reasoning_effort,
-                timeout=options.agent_timeout,
-                retries=options.agent_retries,
-            )
-            config_path = configs_dir / f"{job_name}.yaml"
-            _write_job_config(config_path, config)
+            name = _job_name(skill_name, agent, with_skill)
             expected_keys.extend(_expected_run_keys(manifest, agent, with_skill, options.runs))
-            cases_by_id = {case.case_id: case for case in manifest.cases}
             for task in task_names:
                 case_id = manifest.tasks[task]
                 case = cases_by_id.get(case_id)
@@ -323,20 +404,103 @@ def run_harbor(options: HarborRunOptions) -> Path:
                         "run_index": index,
                         "should_trigger": bool(getattr(case, "should_trigger", True)),
                     }
-            completed = subprocess.run([harbor_bin, "run", "-c", str(config_path), "--yes"], check=False)
-            job_dir = jobs_dir / job_name
-            if completed.returncode != 0:
-                failed_jobs.append(f"{job_name} (exit {completed.returncode})")
-            # Keep results from arms that did finish, even if another arm failed.
-            if (job_dir / "result.json").is_file():
-                job_dirs.append(job_dir)
-            elif completed.returncode == 0:
-                raise RuntimeError(f"Harbor did not write a result for {job_name}: {job_dir}")
+            job_specs.append(
+                {
+                    "job_name": name,
+                    "agent": agent,
+                    "model": model,
+                    "with_skill": with_skill,
+                    "task_names": task_names,
+                }
+            )
+
+    # Run (agent, arm) jobs in parallel for static/local-only suites while
+    # respecting the global trial concurrency budget. Serialize whenever live
+    # remote effects or --source-repo are active so remote attribution cannot collide.
+    if has_live_remote or options.concurrency <= 1 or len(job_specs) <= 1:
+        job_workers = 1
+    else:
+        job_workers = min(len(job_specs), options.concurrency)
+    per_job_concurrency = max(1, options.concurrency // job_workers)
+
+    def _execute_job(spec: dict[str, Any]) -> tuple[str, int, Path, str | None]:
+        jname = spec["job_name"]
+        task_names = spec["task_names"]
+        config = _job_config(
+            job_name=jname,
+            jobs_dir=jobs_dir,
+            tasks_dir=tasks_dir,
+            task_names=task_names,
+            agent=spec["agent"],
+            model=spec["model"],
+            with_skill=spec["with_skill"],
+            skill_path=skill_path,
+            runs=options.runs,
+            concurrency=per_job_concurrency,
+            base_url=options.agent_base_url,
+            api_key_name=options.agent_api_key_name,
+            reasoning_effort=options.reasoning_effort,
+            timeout=options.agent_timeout,
+            retries=options.agent_retries,
+        )
+        config_path = configs_dir / f"{jname}.yaml"
+        _write_job_config(config_path, config)
+        per_trial_timeout = float(options.agent_timeout) if options.agent_timeout else 300.0
+        job_timeout = max(
+            DEFAULT_HARBOR_JOB_TIMEOUT,
+            per_trial_timeout * max(len(task_names), 1) * max(options.runs, 1) + 600.0,
+        )
+        progress.emit(
+            "harbor_job_started",
+            job_name=jname,
+            agent=spec["agent"].value,
+            with_skill=spec["with_skill"],
+            tasks=len(task_names),
+            concurrency=per_job_concurrency,
+        )
+        completed = run_cmd(
+            [harbor_bin, "run", "-c", str(config_path), "--yes"],
+            timeout=job_timeout,
+            capture_output=False,
+            text=False,
+            check=False,
+        )
+        job_dir = jobs_dir / jname
+        progress.emit(
+            "harbor_job_finished",
+            job_name=jname,
+            returncode=completed.returncode,
+            has_result=(job_dir / "result.json").is_file(),
+        )
+        missing_result_err = None
+        if completed.returncode == 0 and not (job_dir / "result.json").is_file():
+            missing_result_err = f"Harbor did not write a result for {jname}: {job_dir}"
+        return jname, completed.returncode, job_dir, missing_result_err
+
+    job_outcomes: list[tuple[str, int, Path, str | None]] = []
+    if job_workers <= 1:
+        for spec in job_specs:
+            job_outcomes.append(_execute_job(spec))
+    else:
+        with ThreadPoolExecutor(max_workers=job_workers) as pool:
+            futures = [pool.submit(_execute_job, spec) for spec in job_specs]
+            for fut in futures:
+                job_outcomes.append(fut.result())
+
+    for jname, returncode, job_dir, missing_result_err in job_outcomes:
+        if returncode != 0:
+            failed_jobs.append(f"{jname} (exit {returncode})")
+        # Keep results from arms that did finish, even if another arm failed.
+        if (job_dir / "result.json").is_file():
+            job_dirs.append(job_dir)
+        elif missing_result_err:
+            raise RuntimeError(missing_result_err)
 
     remote_pair = None
     if remote_pre is not None and options.source_repo:
         remote_pair = (remote_pre, snapshot_remote(options.source_repo))
     results: dict[str, dict] = {}
+    progress.emit("harbor_import_started", jobs=len(job_dirs), grader_concurrency=options.grader_concurrency)
     for job_dir in job_dirs:
         results.update(
             import_job(
@@ -352,8 +516,10 @@ def run_harbor(options: HarborRunOptions) -> Path:
                 budget=budget,
                 pricing=options.pricing,
                 remote=remote_pair,
+                grader_concurrency=options.grader_concurrency,
             )
         )
+    progress.emit("harbor_import_finished", trials_imported=len(results))
 
     # A trial that Harbor dropped must show as an error. Otherwise pass^k and
     # the intervals would use fewer runs than requested, with no warning.
@@ -429,25 +595,38 @@ def run_harbor(options: HarborRunOptions) -> Path:
         summary["hooks"] = hook_records
         write_run_summary(iteration_dir, summary)
     if failed_jobs:
+        progress.emit("suite_failed", failed_jobs=failed_jobs)
         raise RuntimeError(
             "Harbor exited with an error for: "
             + ", ".join(failed_jobs)
             + f". Partial results were written to {iteration_dir}."
         )
+    progress.emit(
+        "suite_completed",
+        backend="harbor",
+        runs_completed=summary.get("runs_completed", 0),
+        duration_seconds=round(time.time() - started, 2),
+    )
     return iteration_dir
 
 
 def _make_grader(options: HarborRunOptions):
     if not options.grader_model:
         return None
-    from agent_skill_eval.graders import LLMGrader
-
-    if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api, options.grader_base_url):
+    if not LLMGrader.has_credentials(
+        options.grader_key_file,
+        options.grader_api,
+        options.grader_base_url,
+        api_key=options.grader_api_key,
+        api_key_env=options.grader_api_key_env,
+    ):
         return None
     return LLMGrader(
         model=options.grader_model,
         base_url=options.grader_base_url,
         api_key_file=options.grader_key_file,
+        api_key=options.grader_api_key,
+        api_key_env=options.grader_api_key_env,
         allowed_models=options.grader_allowed_models,
         api=options.grader_api,
         allow_insecure_base_url=options.allow_insecure_base_url,

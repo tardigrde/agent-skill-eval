@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -26,21 +26,51 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: ruff check src/ tests/
       - run: ruff format --check src/ tests/
+      - run: mypy src/agent_skill_eval
+      - run: agent-skill-eval validate-all --strict
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          python-version: "3.12"
+      - run: pip-audit --strict --progress-spinner off
 
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install Harbor (Python 3.12+ only)
-        if: matrix.python-version != '3.11'
+      - name: Install Harbor
         run: pip install -e ".[harbor]"
-      - run: pytest -v --junitxml=results.xml --cov=agent_skill_eval --cov-report=xml:coverage.xml
+      - name: Harbor lint exported example suites
+        run: |
+          python - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          from agent_skill_eval.harbor.export import export_suite
+
+          examples = Path("examples")
+          skills = Path("skills")
+          with tempfile.TemporaryDirectory() as tmp:
+              for evals_json in sorted(examples.glob("*/evals/evals.json")):
+                  suite_name = evals_json.parents[1].name
+                  skill_dir = skills / suite_name
+                  if not skill_dir.is_dir():
+                      continue
+                  out_dir = Path(tmp) / suite_name
+                  export_suite(evals_path=evals_json, skill_path=skill_dir, out_dir=out_dir)
+                  for task in sorted((out_dir / "tasks").iterdir()):
+                      subprocess.run(["harbor", "lint", str(task)], check=True)
+          PY
+      - run: pytest -n 4 --dist loadscope -v --junitxml=results.xml --cov=agent_skill_eval --cov-report=xml:coverage.xml
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -62,4 +92,4 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-      - run: pytest -v tests/test_cli_smoke.py
+      - run: pytest -v tests/cli/test_cli_smoke.py

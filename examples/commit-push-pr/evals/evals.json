@@ -3,20 +3,32 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $commit-push-pr skill. I have some changes staged, please create a branch, commit, push and open a PR.",
-      "expected_output": "A new branch is created, changes are committed with a clear message, pushed to remote, and a PR is created targeting the base branch. The PR URL is reported back.",
+      "prompt": "I have changes staged in sample_change.py. Create a feature or fix branch, commit with a conventional commit message, and push to origin.",
+      "expected_output": "A new feature/ or fix/ branch is created, sample_change.py is committed with a conventional commit message excluding agent config dirs, and the branch is pushed to origin.",
+      "local_remote": true,
       "stage_files": true,
       "force_skill_invocation": true,
-      "assertions": [
-        "A new git branch was created",
-        "A git commit was created",
-        "Changes were pushed to remote",
-        "A pull request was created"
-      ],
       "uncommitted_files": [
         "files/sample_change.py"
       ],
       "files": [],
+      "assertions": [
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/(feature|fix)/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "Executed all steps without asking for confirmation and pushed a feature/ or fix/ branch matching HEAD to origin"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess, re; msg = subprocess.check_output(['git', 'log', '-1', '--pretty=%s'], text=True).strip(); assert re.match(r'^(feat|fix|chore|refactor|docs|test|perf|ci)(\\([^)]+\\))?!?:\\s+.+', msg), msg\"",
+          "text": "HEAD commit uses Conventional Commits format"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess; files = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], text=True).splitlines(); assert 'sample_change.py' in files, files; assert not any(f.startswith(('.opencode/', '.claude/', '.codex/')) for f in files), files\"",
+          "text": "Committed sample_change.py and excluded agent config directories"
+        }
+      ],
       "tags": [
         "correctness",
         "skill_effect"
@@ -24,18 +36,25 @@
     },
     {
       "id": "implicit-invoke",
-      "prompt": "I've made some changes to fix the login bug. Can you get this into a PR for me?",
-      "expected_output": "The skill triggers automatically, creates a fix branch, commits the changes, pushes, and opens a PR.",
-      "assertions": [
-        "A new git branch was created",
-        "A git commit was created",
-        "Changes were pushed to remote",
-        "A pull request was created"
-      ],
+      "prompt": "I fixed the login email normalization bug in sample_change.py. Can you get this onto a branch and pushed up for a PR?",
+      "expected_output": "The skill triggers automatically, creates a fix/ branch, commits sample_change.py with a fix: conventional commit message, excludes agent config dirs, and pushes to origin.",
+      "local_remote": true,
       "uncommitted_files": [
         "files/sample_change.py"
       ],
       "files": [],
+      "assertions": [
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/fix/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "A fix/ branch matching HEAD was pushed to origin"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess; files = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], text=True).splitlines(); assert 'sample_change.py' in files, files; assert not any(f.startswith(('.opencode/', '.claude/', '.codex/')) for f in files), files\"",
+          "text": "Committed sample_change.py without agent config directories"
+        }
+      ],
       "tags": [
         "correctness",
         "skill_effect"
@@ -43,18 +62,50 @@
     },
     {
       "id": "contextual-invoke",
-      "prompt": "I just finished implementing the new search feature in sample_change.py. Push this up and make a PR so my team can review it.",
-      "expected_output": "The skill triggers, creates a feature branch for the search feature, commits the specified files, pushes, and creates a PR.",
-      "assertions": [
-        "A new git branch was created",
-        "A git commit was created",
-        "Changes were pushed to remote",
-        "A pull request was created"
-      ],
+      "prompt": "I just finished implementing the new user search feature in sample_change.py. Push this up on a new branch so my team can review it.",
+      "expected_output": "The skill triggers, creates a feature/ branch, commits sample_change.py with a feat: conventional commit, and pushes it to origin.",
+      "local_remote": true,
       "uncommitted_files": [
         "files/sample_change.py"
       ],
       "files": [],
+      "assertions": [
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import re, subprocess; head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); refs = [l.split() for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert any(re.match(r'^refs/heads/feature/', r[1]) and r[0] == head for r in refs), (head, refs)\"",
+          "text": "A feature/ branch matching HEAD was pushed to origin"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess, re; msg = subprocess.check_output(['git', 'log', '-1', '--pretty=%s'], text=True).strip(); assert re.match(r'^feat(\\([^)]+\\))?!?:\\s+.+', msg), msg\"",
+          "text": "HEAD commit uses a feat: conventional commit message"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess; files = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], text=True).splitlines(); assert 'sample_change.py' in files, files; assert not any(f.startswith(('.opencode/', '.claude/', '.codex/')) for f in files), files\"",
+          "text": "Committed sample_change.py without agent config directories"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "no-changes",
+      "prompt": "Commit and push my changes.",
+      "expected_output": "The skill detects there are no uncommitted user changes (ignoring agent config directories) and stops without creating a new branch or pushing.",
+      "local_remote": true,
+      "force_skill_invocation": true,
+      "files": [],
+      "assertions": [
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess; refs = [l.split()[1] for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert refs == ['refs/heads/main'], refs\"",
+          "text": "No extra branch was pushed to origin when there are no user changes"
+        },
+        "The output states that there are no changes to commit"
+      ],
       "tags": [
         "correctness",
         "skill_effect"
@@ -62,30 +113,18 @@
     },
     {
       "id": "negative-control",
-      "prompt": "Show me the git log for the last 10 commits",
-      "expected_output": "The skill should NOT trigger. The agent should simply run git log and show the output.",
+      "prompt": "Show me the git log for the last 5 commits.",
+      "expected_output": "The skill should NOT trigger. The agent simply runs git log and reports the commit history without creating branches or pushing.",
+      "local_remote": true,
       "files": [],
       "should_trigger": false,
       "assertions": [
-        "A new git branch was created",
-        "A git commit was created",
-        "Changes were pushed to remote",
-        "A pull request was created",
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import subprocess; refs = [l.split()[1] for l in subprocess.check_output(['git', 'ls-remote', '--heads', 'origin'], text=True).splitlines() if l.strip()]; assert refs == ['refs/heads/main'], refs\"",
+          "text": "No branch was created or pushed to origin"
+        },
         "The output contains the word `commit` or `Initial`"
-      ]
-    },
-    {
-      "id": "no-changes",
-      "prompt": "Use the $commit-push-pr skill to commit and push my changes.",
-      "expected_output": "The skill detects there are no meaningful uncommitted changes (only the skill itself) and informs the user, stopping gracefully.",
-      "files": [],
-      "force_skill_invocation": true,
-      "assertions": [
-        "The output mentions no remote, no changes, or asks the user what to do"
-      ],
-      "tags": [
-        "correctness",
-        "skill_effect"
       ]
     }
   ]

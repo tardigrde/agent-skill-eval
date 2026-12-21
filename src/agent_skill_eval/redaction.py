@@ -14,17 +14,42 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
+
+from agent_skill_eval.atomic import write_text_atomic
 
 REDACTED = "***REDACTED***"
 MIN_SECRET_LENGTH = 12
 
 _SENSITIVE_NAME_RE = re.compile(r"(_API_KEY|_TOKEN|SECRET|PASSWORD|RESPONSES_API_|AGENTIC_CHAT_)", re.IGNORECASE)
+_RUNTIME_SECRETS_LOCK = threading.Lock()
+_RUNTIME_SECRETS: set[str] = set()
+
+
+def register_runtime_secret(value: str | None, *, min_length: int = MIN_SECRET_LENGTH) -> None:
+    """Register an in-memory secret (e.g. discovered OpenCode API key) for redaction."""
+    if not value:
+        return
+    candidate = value.strip()
+    if len(candidate) >= min_length:
+        with _RUNTIME_SECRETS_LOCK:
+            _RUNTIME_SECRETS.add(candidate)
+
+
+def clear_runtime_secrets() -> None:
+    """Clear registered runtime secrets (primarily for test isolation)."""
+    with _RUNTIME_SECRETS_LOCK:
+        _RUNTIME_SECRETS.clear()
 
 
 def credential_values(extra_key_files: tuple[Path | str, ...] = (), min_length: int = MIN_SECRET_LENGTH) -> list[str]:
-    """Exact credential values worth scrubbing: env values + key-file contents."""
+    """Exact credential values worth scrubbing: env values + runtime secrets + key-file contents."""
     values: set[str] = set()
+    with _RUNTIME_SECRETS_LOCK:
+        for secret in _RUNTIME_SECRETS:
+            if len(secret) >= min_length:
+                values.add(secret)
     for name, value in os.environ.items():
         if _SENSITIVE_NAME_RE.search(name):
             candidate = value.strip()
@@ -54,6 +79,35 @@ def redact_text(text: str, values: list[str]) -> tuple[str, int]:
     return text, count
 
 
+def redact_obj(obj: object, values: list[str]) -> tuple[object, int]:
+    """Recursively redact secret strings inside a JSON-compatible object in memory."""
+    if not values:
+        return obj, 0
+    if isinstance(obj, str):
+        return redact_text(obj, values)
+    if isinstance(obj, list):
+        total = 0
+        out_list = []
+        for item in obj:
+            redacted_item, c = redact_obj(item, values)
+            out_list.append(redacted_item)
+            total += c
+        return out_list, total
+    if isinstance(obj, dict):
+        total = 0
+        out_dict = {}
+        for k, v in obj.items():
+            redacted_k = k
+            if isinstance(k, str):
+                redacted_k, kc = redact_text(k, values)
+                total += kc
+            redacted_v, vc = redact_obj(v, values)
+            out_dict[redacted_k] = redacted_v
+            total += vc
+        return out_dict, total
+    return obj, 0
+
+
 def redact_file(path: Path, values: list[str]) -> int:
     """Redact one persisted text file in place; returns replacement count."""
     if not values or not path.is_file():
@@ -65,8 +119,6 @@ def redact_file(path: Path, values: list[str]) -> int:
     redacted, count = redact_text(text, values)
     if count:
         try:
-            from agent_skill_eval.atomic import write_text_atomic
-
             write_text_atomic(path, redacted)
         except OSError:
             return 0

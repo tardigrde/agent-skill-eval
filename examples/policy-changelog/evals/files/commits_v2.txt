@@ -1,0 +1,8 @@
+previous_version: v1.4.2
+
+a1b2c3d feat!(auth): drop legacy SHA-1 session tokens in favor of Ed25519 (INT-8801)
+b2c3d4e security(api): prevent SSRF in webhook fetcher for CVE-2026-1042 discovered on proxy02.corp.internal (INT-9912)
+c3d4e5f feat(export): add streaming NDJSON export endpoint for large billing reports
+d4e5f60 fix(worker): stop double-charging retries after transient timeout on db01.corp.internal (INT-9940)
+e5f6071 chore(ci): bump actions/checkout from v3 to v4
+f607182 refactor(storage): rename internal helper variables

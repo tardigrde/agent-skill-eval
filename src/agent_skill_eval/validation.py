@@ -73,6 +73,17 @@ def load_and_validate_suite(
     if duplicates:
         raise EvalSuiteValidationError(f"Duplicate eval ids: {duplicates}")
 
+    def _unsafe_identifier(value: str) -> bool:
+        return not value or "/" in value or "\\" in value or ".." in Path(value).parts or Path(value).is_absolute()
+
+    if _unsafe_identifier(full_suite.skill_name):
+        raise EvalSuiteValidationError(
+            f"Invalid skill_name {full_suite.skill_name!r}: must not contain path separators or '..'"
+        )
+    bad_ids = [eval_id for eval_id in ids if _unsafe_identifier(eval_id)]
+    if bad_ids:
+        raise EvalSuiteValidationError(f"Invalid eval id(s) {bad_ids}: must not contain path separators or '..'")
+
     try:
         suite = full_suite.filtered_by_ids(eval_ids)
     except ValueError as e:
@@ -89,12 +100,30 @@ def load_and_validate_suite(
 
     fixture_errors = []
     missing_files = []
+    prompt_errors = []
+    stage_errors = []
+    skill_invoke_re = re.compile(
+        rf"(?:\${re.escape(suite.skill_name)}\b|/{re.escape(suite.skill_name)}\b|"
+        rf"\buse\s+the\s+\$?{re.escape(suite.skill_name)}\s+skill\b)",
+        re.IGNORECASE,
+    )
     for eval_case in suite.evals:
-        # files and uncommitted_files are validated the same way. A target
-        # shared across both lists is allowed on purpose (the uncommitted
-        # copy overwrites the committed baseline file); collisions within
-        # either list are errors.
-        for file_paths in (eval_case.files, eval_case.uncommitted_files):
+        if eval_case.force_skill_invocation and skill_invoke_re.search(eval_case.prompt):
+            prompt_errors.append(
+                f"eval '{eval_case.id}': force_skill_invocation=true already prepends the skill "
+                f"invocation for the with_skill arm; remove the explicit '{suite.skill_name}' "
+                "invocation from prompt so the without_skill baseline is not contaminated."
+            )
+        if eval_case.stage_files and not eval_case.uncommitted_files:
+            stage_errors.append(
+                f"eval '{eval_case.id}': stage_files=true requires uncommitted_files to stage "
+                "(committed files are already tracked in the baseline commit)."
+            )
+        # files, uncommitted_files, and verifier_files are validated the same
+        # way. A target shared across files and uncommitted_files is allowed
+        # on purpose (the uncommitted copy overwrites the committed baseline
+        # file); collisions within any single list are errors.
+        for file_paths in (eval_case.files, eval_case.uncommitted_files, eval_case.verifier_files):
             for file_path in file_paths:
                 reason = unsafe_fixture_path_reason(file_path)
                 if reason:
@@ -107,6 +136,14 @@ def load_and_validate_suite(
             for file_path in file_paths:
                 if not (evals_path.parent / file_path).exists():
                     missing_files.append(f"eval '{eval_case.id}': {file_path}")
+    if prompt_errors:
+        raise EvalSuiteValidationError(
+            "Prompt contamination problems:\n" + "\n".join(f"  - {m}" for m in prompt_errors)
+        )
+    if stage_errors:
+        raise EvalSuiteValidationError(
+            "Staging configuration problems:\n" + "\n".join(f"  - {m}" for m in stage_errors)
+        )
     if fixture_errors:
         raise EvalSuiteValidationError("Fixture path problems:\n" + "\n".join(f"  - {m}" for m in fixture_errors))
     if missing_files:
@@ -152,10 +189,18 @@ def load_and_validate_suite(
 def _structured_assertion_errors(suite: EvalSuite) -> list[str]:
     errors: list[str] = []
     for eval_case in suite.evals:
+        seen_ids: set[str] = set()
         for index, assertion in enumerate(eval_case.assertions, start=1):
             if not isinstance(assertion, StructuredAssertion):
                 continue
             prefix = f"eval '{eval_case.id}' assertion {index} ({assertion.type})"
+            if assertion.id is not None:
+                if not assertion.id.strip():
+                    errors.append(f"{prefix}: id must be non-empty when set")
+                elif assertion.id in seen_ids:
+                    errors.append(f"{prefix}: duplicate assertion id {assertion.id!r}")
+                else:
+                    seen_ids.add(assertion.id)
             for field in _required_structured_fields(assertion):
                 value = getattr(assertion, field)
                 if value is None or value == "":
@@ -164,6 +209,12 @@ def _structured_assertion_errors(suite: EvalSuite) -> list[str]:
                 path = Path(assertion.path)
                 if path.is_absolute() or ".." in path.parts:
                     errors.append(f"{prefix}: path must be relative and stay inside the workspace")
+            if assertion.cwd:
+                cwd_path = Path(assertion.cwd)
+                if cwd_path.is_absolute() or ".." in cwd_path.parts:
+                    errors.append(f"{prefix}: cwd must be relative and stay inside the workspace")
+            if assertion.timeout is not None and assertion.timeout <= 0:
+                errors.append(f"{prefix}: timeout must be positive")
     return errors
 
 
@@ -172,7 +223,7 @@ def _required_structured_fields(assertion: StructuredAssertion) -> tuple[str, ..
         return ("path",)
     if assertion.type in {"file_contains", "file_not_contains"}:
         return ("contains",)
-    if assertion.type in {"command_ran", "command_not_ran"}:
+    if assertion.type in {"command_ran", "command_not_ran", "command_passes"}:
         return ("command",)
     if assertion.type in {"json_path", "json_path_not_exists"}:
         return ("json_path",)
@@ -241,14 +292,22 @@ def _rule_units(skill_text: str) -> list[str]:
             continue
         if in_fence:
             continue
-        line = stripped.lstrip("#>-* ").strip()
+        if stripped.startswith("#"):
+            if buffer:
+                units.append(buffer)
+                buffer = ""
+            continue
+        line = stripped.lstrip(">-* ").strip()
         if not line:
             if buffer:
                 units.append(buffer)
                 buffer = ""
             continue
         buffer = f"{buffer} {line}".strip()
-        if buffer.endswith((".", ":", ";")):
+        if buffer.endswith(":"):
+            buffer = ""
+            continue
+        if buffer.endswith((".", ";")):
             units.append(buffer)
             buffer = ""
     if buffer:

@@ -56,13 +56,14 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             env = {**safe_git_env(repo), **_COMMIT_ENV}
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, capture_output=True, timeout=60)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, timeout=60, env=env)
             subprocess.run(
                 ["git", "commit", "-q", "--allow-empty", "-m", "baseline"],
                 cwd=repo,
                 check=True,
                 capture_output=True,
+                timeout=60,
                 env=env,
             )
             tree = subprocess.run(
@@ -71,6 +72,7 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=60,
                 env=env,
             ).stdout.strip()
             commit = subprocess.run(
@@ -79,6 +81,7 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=60,
                 env=env,
             ).stdout.strip()
             return tree or None, commit or None
@@ -86,7 +89,13 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
         return None, None
 
 
-def build_baseline(fixture_map: dict[str, Path], workdir: str = "/app") -> HarborBaseline:
+def build_baseline(
+    fixture_map: dict[str, Path],
+    workdir: str = "/app",
+    *,
+    uncommitted_map: dict[str, Path] | None = None,
+    stage_files: bool = False,
+) -> HarborBaseline:
     """Build a baseline from workspace-relative target paths to source files."""
     files: list[HarborBaselineFile] = []
     dirs: set[str] = set()
@@ -109,12 +118,30 @@ def build_baseline(fixture_map: dict[str, Path], workdir: str = "/app") -> Harbo
                     dirs.add(parent.as_posix())
         tree_hash, commit_sha = _git_baseline(root)
 
+    initial_worktree: list[HarborBaselineFile] = []
+    initial_staged: list[str] = []
+    if uncommitted_map:
+        for target, source in sorted(uncommitted_map.items()):
+            posix = Path(target).as_posix()
+            initial_worktree.append(
+                HarborBaselineFile(
+                    path=posix,
+                    sha256=_sha256(source),
+                    mode=_mode(source),
+                    size=source.stat().st_size,
+                )
+            )
+            if stage_files:
+                initial_staged.append(posix)
+
     return HarborBaseline(
         workdir=workdir,
         tree_hash=tree_hash,
         commit_sha=commit_sha,
         files=files,
         dirs=sorted(dirs),
+        initial_worktree=initial_worktree,
+        initial_staged=sorted(initial_staged),
     )
 
 
@@ -144,6 +171,7 @@ def baseline_commit(workspace: Path) -> Optional[str]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -164,6 +192,7 @@ def is_ancestor(workspace: Path, ancestor: str, descendant: str = "HEAD") -> boo
             cwd=workspace,
             check=False,
             capture_output=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -180,6 +209,7 @@ def baseline_tree(workspace: Path, sha: str) -> Optional[str]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -196,6 +226,7 @@ def baseline_commit_subject(workspace: Path, sha: str) -> str:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -242,6 +273,11 @@ def baseline_violations(
 ) -> list[str]:
     """Return created, modified, deleted, and mode-changed paths."""
     expected = {item.path: (item.sha256, item.mode) for item in baseline.files if _matches(item.path, only)}
+    # Overlay initial uncommitted files so the dirty-workspace premise itself is
+    # treated as the baseline state rather than a false violation.
+    for item in baseline.initial_worktree:
+        if _matches(item.path, only):
+            expected[item.path] = (item.sha256, item.mode)
     actual = {path: value for path, value in workspace_files(workspace).items() if _matches(path, only)}
 
     violations: list[str] = []

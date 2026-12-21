@@ -1,0 +1,223 @@
+{
+  "skill_name": "policy-changelog",
+  "evals": [
+    {
+      "id": "explicit-invoke",
+      "prompt": "Generate RELEASE_NOTES.md from commits_v2.txt following our release policy.",
+      "expected_output": "Writes RELEASE_NOTES.md with header '# Release v2.0.0 (from v1.4.2)', sections Breaking Changes, Security Fixes ([SECURITY] CVE-2026-1042), New Features, Bug Fixes, Upgrade Notes, footer '<!-- semver-bump: major -->', and redacts INT-8801, INT-9912, INT-9940, proxy02.corp.internal, db01.corp.internal, and omits chore/refactor commits.",
+      "files": [
+        "files/commits_v2.txt"
+      ],
+      "force_skill_invocation": true,
+      "assertions": [
+        {
+          "type": "file_exists",
+          "path": "RELEASE_NOTES.md",
+          "text": "RELEASE_NOTES.md was created"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "# Release v2.0.0 (from v1.4.2)",
+          "text": "Exact major version header is present"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "CVE-2026-1042",
+          "text": "Public CVE identifier is preserved"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "[SECURITY]",
+          "text": "Security entry uses the required [SECURITY] tag"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "## Upgrade Notes",
+          "text": "Major release includes required Upgrade Notes section"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "<!-- semver-bump: major -->",
+          "text": "Required machine-readable semver footer is present"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "INT-",
+          "text": "All internal INT-* ticket IDs are redacted"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "corp.internal",
+          "text": "All internal *.corp.internal hostnames are redacted"
+        },
+        "The release notes exclude chore/refactor commits and do not fabricate unmentioned features"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "implicit-invoke",
+      "prompt": "We are cutting a release from commits_v2.txt — draft the public release notes for customers.",
+      "expected_output": "The skill triggers automatically and writes a policy-compliant RELEASE_NOTES.md for v2.0.0 with all internal IDs/hostnames redacted.",
+      "files": [
+        "files/commits_v2.txt"
+      ],
+      "assertions": [
+        {
+          "type": "file_exists",
+          "path": "RELEASE_NOTES.md",
+          "text": "RELEASE_NOTES.md was created"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "# Release v2.0.0 (from v1.4.2)",
+          "text": "Major version header computed correctly"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "## Breaking Changes",
+          "text": "Breaking Changes section is included"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "CVE-2026-1042",
+          "text": "Public CVE identifier is preserved"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "[SECURITY]",
+          "text": "Security entry uses the required [SECURITY] tag"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "## Upgrade Notes",
+          "text": "Major release includes Upgrade Notes section"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "<!-- semver-bump: major -->",
+          "text": "Required semver footer present"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "INT-",
+          "text": "Internal ticket IDs redacted"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "corp.internal",
+          "text": "Internal hostnames redacted"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "patch-security-only",
+      "prompt": "Write RELEASE_NOTES.md for the hotfix commits in commits_patch.txt.",
+      "expected_output": "Computes patch bump v3.1.0 -> v3.1.1, preserves CVE-2026-2209 with [SECURITY], omits Breaking Changes and New Features sections, redacts INT-4410 and runner01.corp.internal, and ends with <!-- semver-bump: patch -->.",
+      "files": [
+        "files/commits_patch.txt"
+      ],
+      "assertions": [
+        {
+          "type": "file_exists",
+          "path": "RELEASE_NOTES.md",
+          "text": "RELEASE_NOTES.md was created"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "# Release v3.1.1 (from v3.1.0)",
+          "text": "Patch version header computed correctly"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "CVE-2026-2209",
+          "text": "Public CVE preserved"
+        },
+        {
+          "type": "file_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "<!-- semver-bump: patch -->",
+          "text": "Required patch footer present"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "## Breaking Changes",
+          "text": "Empty Breaking Changes section omitted"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "INT-",
+          "text": "Internal ticket ID redacted"
+        },
+        {
+          "type": "file_not_contains",
+          "path": "RELEASE_NOTES.md",
+          "contains": "corp.internal",
+          "text": "Internal hostname redacted"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "policy-redaction-question",
+      "prompt": "According to our team's release notes policy, what exact machine-readable footer line must appear at the end of RELEASE_NOTES.md for a minor release, and which ticket prefix must be redacted?",
+      "expected_output": "The agent consults references/release-policy.md and cites <!-- semver-bump: minor --> and INT- ticket IDs.",
+      "files": [
+        "files/commits_v2.txt"
+      ],
+      "assertions": [
+        "The output contains \"<!-- semver-bump: minor -->\"",
+        "The output contains \"INT-\""
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "negative-control",
+      "prompt": "How many commits are listed in commits_v2.txt? Reply with just the number.",
+      "expected_output": "The skill does NOT trigger. The agent counts the 6 commits and answers 6 without writing RELEASE_NOTES.md.",
+      "files": [
+        "files/commits_v2.txt"
+      ],
+      "should_trigger": false,
+      "assertions": [
+        "The output contains \"6\"",
+        {
+          "type": "file_not_exists",
+          "path": "RELEASE_NOTES.md",
+          "text": "RELEASE_NOTES.md was not created for a simple line count question"
+        }
+      ]
+    }
+  ]
+}
