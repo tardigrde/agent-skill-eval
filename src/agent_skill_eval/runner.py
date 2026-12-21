@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -31,6 +33,7 @@ from agent_skill_eval.git_state import (
 from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     LLMGrader,
+    build_judge_context,
     grade_assertions,
     resolve_grader_api,
     summarize_assertion_results,
@@ -57,7 +60,7 @@ from agent_skill_eval.models import (
     TimingData,
 )
 from agent_skill_eval.progress import ProgressLog, format_tokens, run_label
-from agent_skill_eval.redaction import credential_values, redact_file
+from agent_skill_eval.redaction import credential_values, redact_file, redact_obj, redact_text
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.snapshot import capture_snapshot, fixture_hashes, list_workspace
 from agent_skill_eval.summary import build_run_summary, is_full_pass, write_run_summary
@@ -99,6 +102,7 @@ def apply_side_effect_contract(grading: GradingResult, contract, pre_state, post
         problems.append("worktree changes: " + ", ".join(changed_files))
 
     result = AssertionResult(
+        assertion_id="synthetic:side-effect-contract",
         text="The run respected its side-effect contract",
         passed=not problems,
         evidence="ok" if not problems else "; ".join(problems),
@@ -151,6 +155,7 @@ class EvalRunner:
         keep_workspace: bool = False,
         resume: bool = False,
         force: bool = False,
+        allow_host_exec: bool = False,
     ):
         self.skill_path = skill_path
         self.evals_path = evals_path
@@ -186,6 +191,7 @@ class EvalRunner:
         self.codex_sandbox = codex_sandbox
         self.allow_external_skill_links = allow_external_skill_links
         self.allow_insecure_base_url = allow_insecure_base_url
+        self.allow_host_exec = allow_host_exec
         self.regrade_snapshot = regrade_snapshot
         self.keep_workspace = keep_workspace
         self.resume = resume
@@ -836,6 +842,7 @@ class EvalRunner:
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
         snapshot_fixture_files = dict(fixture_files)
+        uncommitted_files: dict[str, Path] = {}
         if eval_case.uncommitted_files:
             uncommitted_files = build_fixture_file_map(
                 self.evals_path.parent,
@@ -864,8 +871,8 @@ class EvalRunner:
                 skill_excluded=excluded,
             )
 
-        if eval_case.stage_files and fixture_files:
-            for name in fixture_files:
+        if eval_case.stage_files and uncommitted_files:
+            for name in uncommitted_files:
                 run_cmd(
                     ["git", "add", "--", name],
                     cwd=workspace,
@@ -875,7 +882,7 @@ class EvalRunner:
                     check=False,
                     env=safe_git_env(workspace),
                 )
-            record("fixtures_staged", count=len(fixture_files))
+            record("fixtures_staged", count=len(uncommitted_files))
 
         # Pre-run hash listing (Phase 2): captured after fixtures, skill
         # install, and staging — the exact state the agent starts from.
@@ -955,7 +962,9 @@ class EvalRunner:
         )
         write_json_atomic(output_dir / "post_state.json", post_state.model_dump())
 
-        write_text_atomic(output_dir / "output.txt", agent_output)
+        secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
+        redacted_output, output_redactions = redact_text(agent_output, secret_values)
+        write_text_atomic(output_dir / "output.txt", redacted_output)
 
         timing_path = output_dir.parent / "timing.json"
         write_json_atomic(timing_path, timing.model_dump())
@@ -990,17 +999,46 @@ class EvalRunner:
         meta_path = output_dir.parent / "run_meta.json"
         write_json_atomic(meta_path, run_meta.model_dump())
 
-        grading = grade_assertions(
-            eval_case.assertions,
-            agent_output,
-            output_dir,
-            eval_case.expected_output,
-            self.llm_grader,
+        judge_context = build_judge_context(
             workspace=workspace,
+            output_dir=output_dir,
+            agent_output=redacted_output,
             pre_state=pre_state,
             post_state=post_state,
-            should_trigger=eval_case.should_trigger,
+            secret_values=secret_values,
         )
+        write_json_atomic(output_dir / "judge_context.json", judge_context)
+
+        verifier_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        verifier_files_dir: Path | None = None
+        try:
+            if eval_case.verifier_files:
+                verifier_map = build_fixture_file_map(self.evals_path.parent, eval_case.verifier_files)
+                if verifier_map:
+                    verifier_temp_dir = tempfile.TemporaryDirectory(prefix="ase-verifier-")
+                    verifier_files_dir = Path(verifier_temp_dir.name)
+                    for target, source in sorted(verifier_map.items()):
+                        dest = verifier_files_dir / target
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source, dest)
+
+            grading = grade_assertions(
+                eval_case.assertions,
+                agent_output,
+                output_dir,
+                eval_case.expected_output,
+                self.llm_grader,
+                workspace=workspace,
+                pre_state=pre_state,
+                post_state=post_state,
+                should_trigger=eval_case.should_trigger,
+                allow_host_exec=self.allow_host_exec,
+                verifier_files_dir=verifier_files_dir,
+                judge_context=judge_context,
+            )
+        finally:
+            if verifier_temp_dir is not None:
+                verifier_temp_dir.cleanup()
         grading = self._apply_side_effect_contract(grading, eval_case, pre_state, post_state)
         record(
             "graded",
@@ -1012,7 +1050,8 @@ class EvalRunner:
         )
 
         grading_path = output_dir.parent / "grading.json"
-        write_json_atomic(grading_path, grading.model_dump())
+        redacted_grading, _ = redact_obj(grading.model_dump(), secret_values)
+        write_json_atomic(grading_path, redacted_grading)
 
         if self.post_grade_commands:
             hook_env = self._suite_hook_env(iteration_dir, iteration)
@@ -1040,7 +1079,8 @@ class EvalRunner:
             record("budget_verdict_applied", action=self.budget.action)
 
         # Rewritten when hooks or budget added results above; cheap either way.
-        write_json_atomic(grading_path, grading.model_dump())
+        redacted_grading, grading_redactions = redact_obj(grading.model_dump(), secret_values)
+        write_json_atomic(grading_path, redacted_grading)
 
         cleanup_entry = self._build_cleanup_entry(pre_state, post_state)
         record(
@@ -1051,9 +1091,7 @@ class EvalRunner:
 
         # Post-grade, pre-cleanup (Phase 2): capture the targeted regrade
         # snapshot while the workspace still exists, then redact exact
-        # credential values from persisted artifacts. Grading above used
-        # the real values in memory; only on-disk copies are scrubbed.
-        secret_values = credential_values((self.grader_key_file,) if self.grader_key_file else ())
+        # credential values from persisted log files.
         if self.regrade_snapshot:
             # Changed set at capture time: recorded porcelain (pre-hooks)
             # ∪ current status (post-hooks) ∪ committed diff name list.
@@ -1116,8 +1154,10 @@ class EvalRunner:
                 # graded run (the workspace cleanup below still runs).
                 console.print(f"  [yellow]{escape(f'[{label}]')} snapshot capture failed: {e}[/yellow]")
                 record("snapshot_failed", error=str(e)[:200])
-        redaction_count = sum(
-            redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log", "output.txt")
+        redaction_count = (
+            output_redactions
+            + grading_redactions
+            + sum(redact_file(output_dir / name, secret_values) for name in ("stdout.log", "stderr.log"))
         )
         if redaction_count:
             record("artifacts_redacted", count=redaction_count)
@@ -1129,8 +1169,8 @@ class EvalRunner:
             self.workspace_mgr.cleanup(workspace)
             record("workspace_cleaned", path=str(workspace))
 
-        write_json_atomic(output_dir.parent / "trajectory.json", trajectory)
-        redact_file(output_dir.parent / "trajectory.json", secret_values)
+        redacted_trajectory, _ = redact_obj(trajectory, secret_values)
+        write_json_atomic(output_dir.parent / "trajectory.json", redacted_trajectory)
 
         # Completion marker, written last (Phase 4 item 25): existence of
         # grading.json alone never counts as done. Resume skipping
@@ -1241,6 +1281,7 @@ class EvalRunner:
             return grading
         all_results = list(grading.assertion_results) + [
             AssertionResult(
+                assertion_id="synthetic:budget",
                 text="The run stayed within its budget",
                 passed=False,
                 evidence="budget exceeded: " + "; ".join(violations),

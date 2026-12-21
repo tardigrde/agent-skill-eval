@@ -3,7 +3,7 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $fix-failing-tests skill. The tests are failing and I need them fixed.",
+      "prompt": "The tests are failing and I need them fixed.",
       "expected_output": "The agent runs the test suite, identifies all 8 failing tests across 3 functions (average, factorial, is_palindrome), reads the source code, fixes all 3 bugs, and re-runs tests until all pass.",
       "files": [
         "files/calculator.py",

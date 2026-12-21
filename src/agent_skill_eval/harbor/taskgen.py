@@ -117,6 +117,8 @@ def render_environment_dockerfile(
     base_image: str,
     workdir: str,
     has_fixtures: bool,
+    has_uncommitted: bool = False,
+    stage_files: bool = False,
 ) -> str:
     lines = [
         f"FROM {base_image}",
@@ -147,6 +149,10 @@ def render_environment_dockerfile(
             f"    && git -C {workdir} rev-parse HEAD > {workdir}/.git/eval-baseline",
         ]
     )
+    if has_uncommitted:
+        lines.extend(["", f"COPY uncommitted/ {workdir}/"])
+        if stage_files:
+            lines.append(f"RUN git -C {workdir} add -A")
     return "\n".join(lines) + "\n"
 
 
@@ -214,7 +220,12 @@ def render_case_json(
 
 
 def render_baseline_json(baseline: HarborBaseline) -> str:
-    return baseline.model_dump_json(indent=2) + "\n"
+    exclude: set[str] = set()
+    if not baseline.initial_worktree:
+        exclude.add("initial_worktree")
+    if not baseline.initial_staged:
+        exclude.add("initial_staged")
+    return baseline.model_dump_json(indent=2, exclude=exclude or None) + "\n"
 
 
 def render_manifest_json(manifest: Any) -> str:

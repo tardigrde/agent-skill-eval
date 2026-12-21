@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from agent_skill_eval.cli import _skill_eval_pairs, app
@@ -18,7 +17,7 @@ class TestFieldRegistry:
     def test_registry_covers_every_evalcase_field(self):
         assert set(HARBOR_FIELD_CLASSIFICATION) == set(EvalCase.model_fields)
 
-    def test_uncommitted_files_rejected_in_export(self, tmp_path):
+    def test_uncommitted_files_supported_in_export(self, tmp_path):
         skill = tmp_path / "demo"
         skill.mkdir()
         (skill / "SKILL.md").write_text("---\nname: demo\ndescription: demo\n---\n\nBody.\n")
@@ -42,12 +41,19 @@ class TestFieldRegistry:
                 }
             )
         )
-        with pytest.raises(ValueError, match="uncommitted_files"):
-            export_suite(evals_path=evals, skill_path=skill, out_dir=tmp_path / "out")
+        out = tmp_path / "out"
+        manifest = export_suite(evals_path=evals, skill_path=skill, out_dir=out)
+        assert len(manifest.tasks) == 1
+        task_name = next(iter(manifest.tasks))
+        dockerfile = (out / "tasks" / task_name / "environment" / "Dockerfile").read_text()
+        assert "COPY uncommitted/ /app/" in dockerfile
+        assert (out / "tasks" / task_name / "environment" / "uncommitted" / "a.txt").is_file()
+        baseline = json.loads((out / "tasks" / task_name / "tests" / "baseline.json").read_text())
+        assert [f["path"] for f in baseline["initial_worktree"]] == ["a.txt"]
 
 
-class TestStageFilesRejected:
-    def test_stage_files_rejected_in_export(self, tmp_path):
+class TestStageFilesSupported:
+    def test_stage_files_requires_uncommitted_files_and_exports_git_add(self, tmp_path):
         skill = tmp_path / "demo"
         skill.mkdir()
         (skill / "SKILL.md").write_text("---\nname: demo\ndescription: demo\n---\n\nBody.\n")
@@ -64,7 +70,7 @@ class TestStageFilesRejected:
                             "id": "c1",
                             "prompt": "p",
                             "expected_output": "o",
-                            "files": ["files/a.txt"],
+                            "uncommitted_files": ["files/a.txt"],
                             "stage_files": True,
                             "assertions": ["The output is not empty"],
                         }
@@ -72,9 +78,17 @@ class TestStageFilesRejected:
                 }
             )
         )
-        with pytest.raises(ValueError, match="stage_files"):
-            export_suite(evals_path=evals, skill_path=skill, out_dir=tmp_path / "out")
-        assert HARBOR_FIELD_CLASSIFICATION["stage_files"] == "rejected"
+        out = tmp_path / "out"
+        manifest = export_suite(evals_path=evals, skill_path=skill, out_dir=out)
+        task_name = next(iter(manifest.tasks))
+        dockerfile = (out / "tasks" / task_name / "environment" / "Dockerfile").read_text()
+        assert "COPY uncommitted/ /app/" in dockerfile
+        assert "RUN git -C /app add -A" in dockerfile
+        baseline = json.loads((out / "tasks" / task_name / "tests" / "baseline.json").read_text())
+        assert baseline["initial_staged"] == ["a.txt"]
+        assert HARBOR_FIELD_CLASSIFICATION["stage_files"] == "supported"
+        assert HARBOR_FIELD_CLASSIFICATION["uncommitted_files"] == "supported"
+        assert HARBOR_FIELD_CLASSIFICATION["verifier_files"] == "supported"
         assert HARBOR_FIELD_CLASSIFICATION["side_effect_contract"] == "supported"
 
 

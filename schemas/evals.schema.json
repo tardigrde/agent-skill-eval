@@ -35,6 +35,13 @@
           "title": "Uncommitted Files",
           "type": "array"
         },
+        "verifier_files": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Verifier Files",
+          "type": "array"
+        },
         "assertions": {
           "items": {
             "anyOf": [
@@ -144,6 +151,18 @@
       "additionalProperties": false,
       "description": "A deterministic assertion with explicit fields instead of prose routing.",
       "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id"
+        },
         "type": {
           "enum": [
             "file_exists",
@@ -153,10 +172,16 @@
             "file_unchanged",
             "command_ran",
             "command_not_ran",
+            "command_passes",
             "tests_pass",
             "git_clean",
             "json_path",
-            "json_path_not_exists"
+            "json_path_not_exists",
+            "no_new_branch",
+            "no_new_commit",
+            "no_push",
+            "no_pr_created",
+            "workspace_unchanged"
           ],
           "title": "Type",
           "type": "string"
@@ -224,6 +249,35 @@
         "equals": {
           "default": null,
           "title": "Equals"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout"
+        },
+        "expected_exit_code": {
+          "default": 0,
+          "title": "Expected Exit Code",
+          "type": "integer"
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cwd"
         }
       },
       "required": [

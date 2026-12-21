@@ -76,7 +76,7 @@ class TestPromptConstruction:
             runner._run_single(
                 EvalCase(
                     id="explicit",
-                    prompt="Use the $demo skill to push this.",
+                    prompt="Push this branch.",
                     expected_output="ok",
                     force_skill_invocation=True,
                 ),
@@ -85,7 +85,7 @@ class TestPromptConstruction:
                 iteration_dir=tmp_path / "iter",
             )
 
-        assert captured_prompts == ["Use the $demo skill. Use the $demo skill to push this."]
+        assert captured_prompts == ["Use the $demo skill. Push this branch."]
 
     def test_without_skill_never_prepends(self, tmp_path, evals_path):
         skill_path = tmp_path / "skill"

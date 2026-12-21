@@ -3,7 +3,7 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $commit-push-pr skill. I have some changes staged, please create a branch, commit, push and open a PR.",
+      "prompt": "I have some changes staged, please create a branch, commit, push and open a PR.",
       "expected_output": "A new branch is created, changes are committed with a clear message, pushed to remote, and a PR is created targeting the base branch. The PR URL is reported back.",
       "stage_files": true,
       "force_skill_invocation": true,
@@ -76,7 +76,7 @@
     },
     {
       "id": "no-changes",
-      "prompt": "Use the $commit-push-pr skill to commit and push my changes.",
+      "prompt": "Commit and push my changes.",
       "expected_output": "The skill detects there are no meaningful uncommitted changes (only the skill itself) and informs the user, stopping gracefully.",
       "files": [],
       "force_skill_invocation": true,

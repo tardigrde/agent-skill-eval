@@ -199,6 +199,40 @@ def check_pr_created(assertion: str, changes: dict[str, Any], should_trigger: bo
     )
 
 
+def check_no_push(assertion: str, changes: dict[str, Any]) -> AssertionResult:
+    branches = changes["branches"]
+    if branches:
+        return AssertionResult(
+            text=assertion,
+            passed=False,
+            evidence=f"Unexpected remote push detected: {branches}",
+            method="host-remote",
+        )
+    return AssertionResult(
+        text=assertion,
+        passed=True,
+        evidence="No branch was pushed to remote",
+        method="host-remote",
+    )
+
+
+def check_no_pr_created(assertion: str, changes: dict[str, Any]) -> AssertionResult:
+    prs = changes["prs"]
+    if prs:
+        return AssertionResult(
+            text=assertion,
+            passed=False,
+            evidence=f"Unexpected PR(s) created: {[pr.get('number') for pr in prs]}",
+            method="host-remote",
+        )
+    return AssertionResult(
+        text=assertion,
+        passed=True,
+        evidence="No PR was created",
+        method="host-remote",
+    )
+
+
 def check_contract(contract: dict[str, Any], changes: dict[str, Any]) -> Optional[AssertionResult]:
     """Grade the remote part of the side-effect contract. None if it has no remote rule."""
     forbid_branches = not contract.get("allow_new_remote_branches", True)
@@ -211,6 +245,7 @@ def check_contract(contract: dict[str, Any], changes: dict[str, Any]) -> Optiona
     if forbid_reviews and changes["prs"]:
         problems.append("new review requests: " + ", ".join(str(pr.get("number")) for pr in changes["prs"]))
     return AssertionResult(
+        assertion_id="synthetic:side-effect-contract:remote",
         text="The run stayed inside its remote side-effect contract",
         passed=not problems,
         evidence="; ".join(problems) or "No remote side-effect violations",
@@ -218,8 +253,9 @@ def check_contract(contract: dict[str, Any], changes: dict[str, Any]) -> Optiona
     )
 
 
-def missing_remote_result(assertion: str) -> AssertionResult:
+def missing_remote_result(assertion: str, *, assertion_id: str | None = None) -> AssertionResult:
     return AssertionResult(
+        assertion_id=assertion_id,
         text=assertion,
         passed=False,
         evidence="Remote checks need --source-repo on the Harbor backend; none was given",
@@ -230,6 +266,8 @@ def missing_remote_result(assertion: str) -> AssertionResult:
 __all__ = [
     "attribute_remote_changes",
     "check_contract",
+    "check_no_pr_created",
+    "check_no_push",
     "check_pr_created",
     "check_pushed",
     "missing_remote_result",

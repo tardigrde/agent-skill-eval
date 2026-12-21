@@ -33,7 +33,7 @@ DEFAULT_WORKDIR = "/app"
 DEFAULT_TASK_VERSION = "1.0"
 _WORKDIR_RE = re.compile(r"/[A-Za-z0-9._/-]*")
 _IMAGE_RE = re.compile(r"[A-Za-z0-9._:/@+-]+")
-_DEFERRED_STRUCTURED = {"command_ran", "command_not_ran", "tests_pass"}
+_DEFERRED_STRUCTURED = {"command_ran", "command_not_ran", "tests_pass", "no_push", "no_pr_created"}
 _DEFERRED_PROSE = {"pushed", "pr-created", "command-ran", "content-contains", "valid-json", "llm"}
 
 # Every EvalCase field classified for the Harbor backend (plan.md Phase 6,
@@ -47,14 +47,12 @@ HARBOR_FIELD_CLASSIFICATION: dict[str, str] = {
     "prompt": "supported",
     "expected_output": "supported",
     "files": "supported",
-    "uncommitted_files": "rejected",
+    "uncommitted_files": "supported",
+    "verifier_files": "supported",
     "assertions": "supported",
     "should_trigger": "supported",
     "force_skill_invocation": "supported",
-    # Fixtures are committed into the task image, so the staged-index
-    # premise cannot be expressed; silently dropping it would change
-    # case semantics (same defect class as uncommitted_files).
-    "stage_files": "rejected",
+    "stage_files": "supported",
     "side_effect_level": "supported",
     # Split support: verifier grades the local part in-container, the
     # host importer grades the remote part.
@@ -94,22 +92,33 @@ def _write(path: Path, content: str, *, executable: bool = False) -> None:
         path.chmod(0o755)
 
 
-def _copy_fixtures(task_dir: Path, fixture_map: dict[str, Path]) -> bool:
-    if not fixture_map:
+def _copy_file_map(root: Path, file_map: dict[str, Path], label: str) -> bool:
+    if not file_map:
         return False
-    root = task_dir / "environment" / "fixtures"
     root_resolved = root.resolve(strict=False)
-    for target, source in sorted(fixture_map.items()):
+    for target, source in sorted(file_map.items()):
         if ".git" in Path(target).parts:
-            raise ValueError(f"Refusing fixture target inside .git: {target!r}")
+            raise ValueError(f"Refusing {label} target inside .git: {target!r}")
         destination = root / target
         if not destination.resolve(strict=False).is_relative_to(root_resolved):
-            raise ValueError(f"Refusing fixture destination outside the fixtures root: {target!r}")
+            raise ValueError(f"Refusing {label} destination outside the {label} root: {target!r}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not destination.resolve(strict=False).is_relative_to(root_resolved):
-            raise ValueError(f"Refusing fixture destination outside the fixtures root: {target!r}")
+            raise ValueError(f"Refusing {label} destination outside the {label} root: {target!r}")
         shutil.copy2(source, destination)
     return True
+
+
+def _copy_fixtures(task_dir: Path, fixture_map: dict[str, Path]) -> bool:
+    return _copy_file_map(task_dir / "environment" / "fixtures", fixture_map, "fixture")
+
+
+def _copy_uncommitted(task_dir: Path, uncommitted_map: dict[str, Path]) -> bool:
+    return _copy_file_map(task_dir / "environment" / "uncommitted", uncommitted_map, "uncommitted fixture")
+
+
+def _copy_verifier_files(tests_dir: Path, verifier_map: dict[str, Path]) -> bool:
+    return _copy_file_map(tests_dir / "verifier_files", verifier_map, "verifier file")
 
 
 def _copy_grader(task_tests_dir: Path) -> None:
@@ -174,20 +183,6 @@ def export_suite(
 
     suite, _report = load_and_validate_suite(evals_path, eval_ids, side_effect_levels)
 
-    for case in suite.evals:
-        if case.uncommitted_files:
-            raise ValueError(
-                f"Case {case.id!r} uses uncommitted_files, which the Harbor backend does not support "
-                "(fixtures are committed into the task image; the dirty-workspace premise cannot be "
-                "expressed yet). Run it on the native backend, or remove uncommitted_files."
-            )
-        if case.stage_files:
-            raise ValueError(
-                f"Case {case.id!r} uses stage_files, which the Harbor backend does not support "
-                "(fixtures are committed into the task image; the staged-index premise cannot be "
-                "expressed). Run it on the native backend, or remove stage_files."
-            )
-
     if out_dir.exists() and any(out_dir.iterdir()):
         if not force:
             raise ValueError(f"Output directory is not empty: {out_dir}. Use --force to replace it.")
@@ -214,6 +209,8 @@ def export_suite(
 
     for case in suite.evals:
         fixture_map = build_fixture_file_map(evals_path.parent, case.files)
+        uncommitted_map = build_fixture_file_map(evals_path.parent, case.uncommitted_files)
+        verifier_map = build_fixture_file_map(evals_path.parent, case.verifier_files)
         task_base = safe_task_name(str(case.id))
         variants = _task_variants(case, task_base)
         if any(name in used_task_names for name, _arm, _prefix in variants):
@@ -227,7 +224,13 @@ def export_suite(
             prefix = prefix_text if needs_prefix else None
             task_dir = tasks_root / task_name
             has_fixtures = _copy_fixtures(task_dir, fixture_map)
-            baseline = build_baseline(fixture_map, workdir)
+            has_uncommitted = _copy_uncommitted(task_dir, uncommitted_map)
+            baseline = build_baseline(
+                fixture_map,
+                workdir,
+                uncommitted_map=uncommitted_map,
+                stage_files=case.stage_files,
+            )
             live = case.side_effect_level in {"live-safe", "live-external"}
             deferred = deferred_assertions(case.assertions)
 
@@ -248,6 +251,8 @@ def export_suite(
                     base_image=base_image,
                     workdir=workdir,
                     has_fixtures=has_fixtures,
+                    has_uncommitted=has_uncommitted,
+                    stage_files=case.stage_files,
                 ),
             )
             tests_dir = task_dir / "tests"
@@ -272,6 +277,7 @@ def export_suite(
                 ),
             )
             _write(tests_dir / "baseline.json", render_baseline_json(baseline))
+            _copy_verifier_files(tests_dir, verifier_map)
             _copy_grader(tests_dir)
 
             task_names.append(task_name)

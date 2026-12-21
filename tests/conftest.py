@@ -61,7 +61,7 @@ def evals_path(tmp_path):
                     },
                     {
                         "id": "explicit",
-                        "prompt": "Use the $demo skill to push this.",
+                        "prompt": "Push this change to a PR.",
                         "expected_output": "ok",
                         "assertions": ["A new git branch was created"],
                         "force_skill_invocation": True,

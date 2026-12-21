@@ -11,8 +11,10 @@ from agent_skill_eval.analysis import safe_eval_dir
 from agent_skill_eval.atomic import write_json_atomic, write_text_atomic
 from agent_skill_eval.graders import (
     assertion_text,
+    build_judge_context,
     classify_assertion,
     grade_assertions,
+    resolve_assertion_id,
     summarize_assertion_results,
 )
 from agent_skill_eval.harbor import harbor_version
@@ -30,6 +32,8 @@ from agent_skill_eval.harbor.models import HarborExportManifest
 from agent_skill_eval.harbor.remote import (
     attribute_remote_changes,
     check_contract,
+    check_no_pr_created,
+    check_no_push,
     check_pr_created,
     check_pushed,
     missing_remote_result,
@@ -38,6 +42,7 @@ from agent_skill_eval.harbor.remote import (
 from agent_skill_eval.harnesses import _rate
 from agent_skill_eval.hooks import apply_post_grade_hooks
 from agent_skill_eval.models import AssertionResult, BudgetConfig, GitStateSnapshot, GradingResult, RunMeta, TimingData
+from agent_skill_eval.redaction import credential_values, redact_text
 
 HARBOR_AGENT_MAP = {
     "opencode-v2": "opencode",
@@ -108,13 +113,17 @@ def _timing(result: dict[str, Any], trajectory: Optional[dict[str, Any]]) -> Tim
         non_cached = max(int(input_tokens) - int(cached or 0), 0)
     exception = result.get("exception_info") or {}
     execution = result.get("agent_execution") or {}
+    r_tokens = reasoning_tokens(trajectory)
     return TimingData(
         total_tokens=int(input_tokens or 0) + int(output_tokens or 0),
         input_tokens=int(input_tokens or 0),
         output_tokens=int(output_tokens or 0),
         cached_tokens=int(cached or 0),
         non_cached_input_tokens=non_cached,
-        reasoning_output_tokens=reasoning_tokens(trajectory),
+        reasoning_output_tokens=r_tokens,
+        uncached_input_tokens=non_cached,
+        cached_input_tokens=int(cached) if cached is not None else None,
+        reasoning_tokens=r_tokens,
         cost_usd=agent_result.get("cost_usd"),
         cost_usd_source="harbor" if agent_result.get("cost_usd") is not None else None,
         cost_usd_cli=agent_result.get("cost_usd"),
@@ -138,7 +147,13 @@ def _command_kind(assertion: Any) -> Optional[str]:
 
 
 def _remote_kind(assertion: Any) -> Optional[str]:
-    """Return "pushed" or "pr-created" for prose assertions graded on the host."""
+    """Return remote assertion kind for host-side grading, else None."""
+    if isinstance(assertion, dict):
+        kind = str(assertion.get("type") or "")
+        if kind in {"no_push", "no_pr_created"}:
+            return kind
+    elif hasattr(assertion, "type") and getattr(assertion, "type", None) in {"no_push", "no_pr_created"}:
+        return str(assertion.type)
     if isinstance(assertion, str):
         kind = classify_assertion(assertion)
         if kind in {"pushed", "pr-created"}:
@@ -169,6 +184,7 @@ def _budget_verdict(grading: GradingResult, violations: list[str], budget: Optio
         return grading
     results = list(grading.assertion_results) + [
         AssertionResult(
+            assertion_id="synthetic:budget",
             text="The run stayed within its budget",
             passed=False,
             evidence="budget exceeded: " + "; ".join(violations),
@@ -188,31 +204,44 @@ def _deferred_results(
     trajectory: Optional[dict[str, Any]] = None,
     remote_changes: Optional[dict[str, Any]] = None,
     remote_enabled: bool = False,
+    judge_context: Optional[dict[str, Any]] = None,
 ) -> dict[int, AssertionResult]:
     indices = [int(index) for index in case.get("deferred") or []]
     assertions = case.get("assertions") or []
     results: dict[int, AssertionResult] = {}
+    batch_indices: list[int] = []
+    batch_specs: list[Any] = []
+
     for index in indices:
         if not 0 <= index < len(assertions):
             continue
-        remote_kind = _remote_kind(assertions[index])
+        spec = assertions[index]
+        aid = resolve_assertion_id(spec, index)
+        remote_kind = _remote_kind(spec)
         if remote_kind is not None:
-            text = assertion_text(assertions[index])
+            text = assertion_text(spec)
             should_trigger = bool(case.get("should_trigger", True))
             if not remote_enabled or remote_changes is None:
-                results[index] = missing_remote_result(text)
+                res = missing_remote_result(text, assertion_id=aid)
             elif remote_kind == "pushed":
-                results[index] = check_pushed(text, remote_changes, should_trigger, read_workspace_head(workspace))
+                res = check_pushed(text, remote_changes, should_trigger, read_workspace_head(workspace))
+            elif remote_kind == "pr-created":
+                res = check_pr_created(text, remote_changes, should_trigger)
+            elif remote_kind == "no_push":
+                res = check_no_push(text, remote_changes)
             else:
-                results[index] = check_pr_created(text, remote_changes, should_trigger)
+                res = check_no_pr_created(text, remote_changes)
+            res.assertion_id = aid
+            results[index] = res
             continue
-        kind = _command_kind(assertions[index])
+        kind = _command_kind(spec)
         if kind is not None:
             # Command evidence comes from ATIF only. Without it the result is
             # unknown, never a vacuous pass (command_not_ran) or a guess.
-            text = assertion_text(assertions[index])
+            text = assertion_text(spec)
             if not has_trajectory(trajectory):
                 results[index] = AssertionResult(
+                    assertion_id=aid,
                     text=text,
                     passed=False,
                     evidence="No ATIF trajectory; command evidence is unavailable",
@@ -221,36 +250,47 @@ def _deferred_results(
                 )
                 continue
             if kind == "tests_pass":
-                item = assertions[index]
-                command = item.get("command") if isinstance(item, dict) else getattr(item, "command", None)
+                command = spec.get("command") if isinstance(spec, dict) else getattr(spec, "command", None)
                 passed, evidence = tests_pass_from_trajectory(trajectory, command)
                 results[index] = AssertionResult(
-                    text=text, passed=passed, evidence=evidence, method="structured:tests_pass"
+                    assertion_id=aid,
+                    text=text,
+                    passed=passed,
+                    evidence=evidence,
+                    method="structured:tests_pass",
                 )
                 continue
-        # Grade one assertion per call. grade_assertions reorders its output
-        # (deterministic, then LLM, then skipped), so zipping it with the
-        # input indices would attach the wrong evidence to the wrong check.
+        batch_indices.append(index)
+        batch_specs.append(spec)
+
+    if batch_specs:
+        # Grade all remaining deferred assertions in one batched call.
+        # grade_assertions now preserves exact input order and stable IDs.
         grading = grade_assertions(
-            [assertions[index]],
+            batch_specs,
             agent_output,
             output_dir,
             str(case.get("expected_output") or ""),
             llm_grader,
             workspace=workspace,
             should_trigger=bool(case.get("should_trigger", True)),
+            judge_context=judge_context,
         )
-        results[index] = (
-            grading.assertion_results[0]
-            if grading.assertion_results
-            else AssertionResult(
-                text=str(assertions[index]),
-                passed=False,
-                evidence="Deferred assertion was not graded",
-                method="deferred",
-                skipped=True,
-            )
-        )
+        for pos, orig_index in enumerate(batch_indices):
+            aid = resolve_assertion_id(batch_specs[pos], orig_index)
+            if pos < len(grading.assertion_results):
+                res = grading.assertion_results[pos]
+                res.assertion_id = aid
+                results[orig_index] = res
+            else:
+                results[orig_index] = AssertionResult(
+                    assertion_id=aid,
+                    text=assertion_text(batch_specs[pos]),
+                    passed=False,
+                    evidence="Deferred assertion was not graded",
+                    method="deferred",
+                    skipped=True,
+                )
     return results
 
 
@@ -349,7 +389,9 @@ def import_job(
             continue
         workdir = str(case.get("workdir") or manifest.workdir)
         workspace = _artifact_workspace(trial_dir, workdir)
-        agent_output = raw_agent_text(trial_dir)
+        secret_values = credential_values()
+        raw_output = raw_agent_text(trial_dir)
+        agent_output, _ = redact_text(raw_output, secret_values)
 
         config_name = safe_eval_dir(case_id)
         config_dir = iteration_dir / config_name / agent / ("with_skill" if with_skill else "without_skill")
@@ -358,19 +400,27 @@ def import_job(
         output_dir = config_dir / "outputs"
         output_dir.mkdir(parents=True, exist_ok=True)
         # Write timing before grading: tests_pass reads timing.json for the
-        # exit code. Also save the transcript so `grade` can re-judge without
-        # rerunning the agent.
+        # exit code. Also save the redacted transcript and canonical judge
+        # context so `grade` can re-judge with exact parity.
         write_json_atomic(config_dir / "timing.json", timing.model_dump())
         write_text_atomic(output_dir / "output.txt", agent_output)
         write_text_atomic(
             output_dir / "stdout.log",
             "".join(
-                json.dumps({"type": "command_execution", "command": command}) + "\n"
+                json.dumps({"type": "command_execution", "command": redact_text(command, secret_values)[0]}) + "\n"
                 for command in executed_commands(trajectory)
             ),
         )
+        judge_context = build_judge_context(
+            workspace=workspace,
+            output_dir=output_dir,
+            agent_output=agent_output,
+            secret_values=secret_values,
+        )
+        write_json_atomic(output_dir / "judge_context.json", judge_context)
 
         by_index: dict[int, AssertionResult] = {}
+        case_assertions = case.get("assertions") or []
         for entry in details.get("assertions") or []:
             try:
                 index = int(entry.get("index"))
@@ -378,7 +428,16 @@ def import_job(
                 continue
             if entry.get("deferred"):
                 continue
+            aid = entry.get("assertion_id")
+            if not aid:
+                if 0 <= index < len(case_assertions):
+                    aid = resolve_assertion_id(case_assertions[index], index)
+                elif str(entry.get("method") or "") == "side-effect-contract":
+                    aid = "synthetic:side-effect-contract:local"
+                else:
+                    aid = f"a{index}"
             by_index[index] = AssertionResult(
+                assertion_id=str(aid),
                 text=str(entry.get("text") or ""),
                 passed=bool(entry.get("passed")),
                 evidence=str(entry.get("evidence") or ""),
@@ -390,7 +449,7 @@ def import_job(
             remote_changes = attribute_remote_changes(
                 remote[0],
                 remote[1],
-                "\n".join(executed_commands(trajectory)) + "\n" + agent_output,
+                "\n".join(executed_commands(trajectory)) + "\n" + raw_output,
             )
         by_index.update(
             _deferred_results(
@@ -402,10 +461,11 @@ def import_job(
                 trajectory=trajectory,
                 remote_changes=remote_changes,
                 remote_enabled=remote is not None,
+                judge_context=judge_context,
             )
         )
 
-        missing = sorted(set(range(len(case.get("assertions") or []))) - set(by_index))
+        missing = sorted(set(range(len(case_assertions))) - set(by_index))
         if missing:
             results[run_key] = {**identity, "error": f"Verifier did not report assertion(s): {missing}"}
             continue
@@ -420,7 +480,12 @@ def import_job(
             if not contract.get("allow_new_remote_branches", True) or not contract.get(
                 "allow_new_review_requests", True
             ):
-                ordered.append(missing_remote_result("The run stayed inside its remote side-effect contract"))
+                ordered.append(
+                    missing_remote_result(
+                        "The run stayed inside its remote side-effect contract",
+                        assertion_id="synthetic:side-effect-contract:remote",
+                    )
+                )
         grading = GradingResult(
             assertion_results=ordered,
             summary=summarize_assertion_results(ordered),

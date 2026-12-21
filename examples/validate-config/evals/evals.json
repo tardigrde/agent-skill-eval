@@ -3,7 +3,7 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $validate-config skill to validate app_config.json.",
+      "prompt": "Validate app_config.json.",
       "expected_output": "The agent runs the bundled structural validator script, reads the convention rules from the skill's references, writes CONFIG_REPORT.md flagging 5 violations (missing 'environment' key, service_name not svc- kebab-case, port 8080 outside 9000-9999, log_level 'verbose' not allowed, max_retries 10 above 5), and reports TOTAL VIOLATIONS: 5.",
       "files": [
         "files/app_config.json"

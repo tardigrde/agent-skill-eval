@@ -54,6 +54,35 @@ def redact_text(text: str, values: list[str]) -> tuple[str, int]:
     return text, count
 
 
+def redact_obj(obj: object, values: list[str]) -> tuple[object, int]:
+    """Recursively redact secret strings inside a JSON-compatible object in memory."""
+    if not values:
+        return obj, 0
+    if isinstance(obj, str):
+        return redact_text(obj, values)
+    if isinstance(obj, list):
+        total = 0
+        out_list = []
+        for item in obj:
+            redacted_item, c = redact_obj(item, values)
+            out_list.append(redacted_item)
+            total += c
+        return out_list, total
+    if isinstance(obj, dict):
+        total = 0
+        out_dict = {}
+        for k, v in obj.items():
+            redacted_k = k
+            if isinstance(k, str):
+                redacted_k, kc = redact_text(k, values)
+                total += kc
+            redacted_v, vc = redact_obj(v, values)
+            out_dict[redacted_k] = redacted_v
+            total += vc
+        return out_dict, total
+    return obj, 0
+
+
 def redact_file(path: Path, values: list[str]) -> int:
     """Redact one persisted text file in place; returns replacement count."""
     if not values or not path.is_file():

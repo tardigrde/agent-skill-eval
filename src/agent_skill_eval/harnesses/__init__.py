@@ -157,8 +157,39 @@ def detect_skill_invocation(
         return None, "codex log has no structured skill-read event"
 
     if agent_type == AgentType.CLAUDE_CODE:
+        saw_stream_events = False
+        saw_tool_event = False
+        for line in stdout.splitlines():
+            clean = strip_terminal_escapes(line).strip()
+            if not clean:
+                continue
+            try:
+                event = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            etype = event.get("type")
+            if etype in {"system", "assistant", "user", "result"}:
+                saw_stream_events = True
+            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            content = message.get("content") if isinstance(message.get("content"), list) else []
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                saw_tool_event = True
+                tool_name = str(block.get("name") or "")
+                tool_input = block.get("input") or {}
+                strings = _iter_strings(tool_input)
+                if tool_name.lower() == "skill":
+                    if not strings or any(skill_name.lower() in text.lower() for text in strings):
+                        return True, f"claude-code tool 'Skill' invoked {skill_name}"
+                if any(_mentions_skill(text, markers) for text in strings):
+                    return True, f"claude-code tool '{tool_name or 'tool'}' read the installed SKILL.md"
         if _mentions_skill(stdout + "\n" + stderr, markers):
             return True, "installed SKILL.md path appears in claude-code logs"
+        if saw_tool_event or saw_stream_events:
+            return False, "claude-code stream-json events present, but none invoked the skill"
         return None, "claude-code JSON output exposes no tool-call events"
 
     return None, "skill invocation detection is unavailable for this harness"
@@ -499,7 +530,8 @@ class ClaudeCodeHarness(AgentHarness):
             "claude",
             "-p",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--dangerously-skip-permissions",
         ]
         if self.model:
@@ -509,26 +541,65 @@ class ClaudeCodeHarness(AgentHarness):
 
     def parse_output(self, stdout: str, stderr: str) -> tuple[str, TimingData]:
         timing = TimingData()
-        final_text = ""
+        assistant_texts: list[str] = []
+        result_text: Optional[str] = None
+        parsed_any_event = False
+        saw_result_usage = False
 
-        try:
-            data = json.loads(stdout)
-            if isinstance(data, dict):
-                final_text = data.get("result", "")
-                usage = data.get("usage", {})
-                timing.input_tokens = usage.get("input_tokens", 0)
-                timing.output_tokens = usage.get("output_tokens", 0)
-                timing.cached_tokens = usage.get("cache_read_input_tokens", 0)
-                timing.cache_creation_tokens = usage.get("cache_creation_input_tokens", 0)
-                raw_cost = data.get("total_cost_usd")
-                timing.cost_usd = float(raw_cost) if raw_cost is not None else None
-                timing.total_tokens = timing.input_tokens + timing.output_tokens
-                duration_s = data.get("duration_ms", 0)
-                if duration_s:
-                    timing.duration_ms = duration_s
-        except json.JSONDecodeError:
-            final_text = stdout
+        # Parse JSONL stream-json frames first (also accepts a single JSON object).
+        for raw_line in stdout.splitlines():
+            clean = strip_terminal_escapes(raw_line).strip()
+            if not clean:
+                continue
+            try:
+                event = json.loads(clean)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            parsed_any_event = True
+            etype = event.get("type")
 
+            if etype == "assistant":
+                message = event.get("message") if isinstance(event.get("message"), dict) else {}
+                content = message.get("content") if isinstance(message.get("content"), list) else []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text = str(block.get("text") or "")
+                        if text:
+                            assistant_texts.append(text)
+                usage = message.get("usage")
+                if isinstance(usage, dict) and not saw_result_usage:
+                    timing.input_tokens += int(usage.get("input_tokens") or 0)
+                    timing.output_tokens += int(usage.get("output_tokens") or 0)
+                    timing.cached_tokens += int(usage.get("cache_read_input_tokens") or 0)
+                    timing.cache_creation_tokens += int(usage.get("cache_creation_input_tokens") or 0)
+            elif etype == "result" or ("result" in event and etype is None):
+                if isinstance(event.get("result"), str):
+                    result_text = event["result"]
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    saw_result_usage = True
+                    timing.input_tokens = int(usage.get("input_tokens") or 0)
+                    timing.output_tokens = int(usage.get("output_tokens") or 0)
+                    timing.cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+                    timing.cache_creation_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+                raw_cost = event.get("total_cost_usd")
+                if raw_cost is not None:
+                    timing.cost_usd = float(raw_cost)
+                duration_ms = event.get("duration_ms")
+                if duration_ms:
+                    timing.duration_ms = int(duration_ms)
+
+        if not parsed_any_event:
+            return stdout, timing
+
+        timing.total_tokens = timing.input_tokens + timing.output_tokens
+        if timing.cached_tokens > 0:
+            timing.cached_input_tokens = timing.cached_tokens
+        if timing.cache_creation_tokens > 0:
+            timing.cache_write_tokens = timing.cache_creation_tokens
+        final_text = result_text if result_text is not None else "\n".join(assistant_texts)
         return final_text, timing
 
     def finalize_timing(self, timing: TimingData) -> None:

@@ -171,6 +171,10 @@ def apply_post_grade_hooks(
     if not extra_results:
         return grading, records
 
+    for idx, result in enumerate(extra_results):
+        if not result.assertion_id:
+            result.assertion_id = f"synthetic:hook:{idx}"
+
     all_results = list(grading.assertion_results) + extra_results
     return (
         GradingResult(

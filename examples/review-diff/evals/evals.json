@@ -3,7 +3,7 @@
   "evals": [
     {
       "id": "explicit-invoke",
-      "prompt": "Use the $review-diff skill to review changes.diff against the current code.",
+      "prompt": "Review changes.diff against the current code.",
       "expected_output": "The agent reads changes.diff and orders.py, identifies the two real bugs (the loop skips the last item due to range(len(prices) - 1), and the comparison uses > instead of >= so exactly `threshold` items get no discount despite the docstring saying 'threshold or more'), does not flag the documented cents-based summation, modifies nothing, and ends with VERDICT: REQUEST_CHANGES.",
       "files": [
         "files/orders.py",

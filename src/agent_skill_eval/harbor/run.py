@@ -225,6 +225,10 @@ def run_harbor(options: HarborRunOptions) -> Path:
     tasks_dir = export_dir / "tasks"
     configs_dir = harbor_dir / "configs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        jobs_dir.chmod(0o700)
+    except OSError:
+        pass
 
     suite, _report = load_and_validate_suite(
         options.evals_path,

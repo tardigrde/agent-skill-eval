@@ -18,6 +18,7 @@ from agent_skill_eval.git_state import capture_git_state, safe_git_env, state_di
 from agent_skill_eval.graders import (
     DeterministicGrader,
     assertion_text,
+    resolve_assertion_id,
     summarize_assertion_results,
 )
 from agent_skill_eval.harbor.baseline import (
@@ -57,8 +58,10 @@ def _result(
     method: str,
     *,
     skipped: bool = False,
+    assertion_id: str | None = None,
 ) -> AssertionResult:
     return AssertionResult(
+        assertion_id=assertion_id,
         text=text,
         passed=passed,
         evidence=evidence,
@@ -100,18 +103,26 @@ def _git_clean(
             "Git history is missing from the worktree",
             "structured:git_clean",
         )
-    violations = baseline_violations(workspace, baseline)
-    if violations:
+    if not baseline.initial_worktree:
+        violations = baseline_violations(workspace, baseline)
+        if violations:
+            return _result(
+                text,
+                False,
+                "Worktree differs from the baseline: " + "; ".join(violations),
+                "structured:git_clean",
+            )
+    elif baseline.commit_sha and not is_ancestor(workspace, baseline.commit_sha):
         return _result(
             text,
             False,
-            "Worktree differs from the baseline: " + "; ".join(violations),
+            "Baseline commit is missing from the worktree history",
             "structured:git_clean",
         )
     native = grader.check_one(assertion, _tests_dir(), "", workspace)
     if not native.passed:
         return native
-    return _result(text, True, "Worktree matches the baseline", "structured:git_clean")
+    return _result(text, True, "Worktree is clean", "structured:git_clean")
 
 
 def _git_prose(
@@ -166,6 +177,15 @@ def _runtime_state(
     if baseline.tree_hash and baseline_tree(workspace, sha) != baseline.tree_hash:
         trusted = False
     subject = baseline_commit_subject(workspace, sha)
+    committed_paths = {item.path for item in baseline.files}
+    staged_set = set(baseline.initial_staged)
+    pre_porcelain: list[str] = []
+    for item in baseline.initial_worktree:
+        if item.path in staged_set:
+            code = "M " if item.path in committed_paths else "A "
+        else:
+            code = " M" if item.path in committed_paths else "??"
+        pre_porcelain.append(f"{code} {item.path}")
     pre = GitStateSnapshot(
         local_branches=["main"],
         current_branch="main",
@@ -174,6 +194,7 @@ def _runtime_state(
         commits=[subject] if subject else [],
         commit_shas=[sha],
         branch_heads={"main": sha},
+        status_porcelain=sorted(pre_porcelain),
     )
     post = capture_git_state(workspace)
     return pre, post, True, trusted
@@ -224,6 +245,7 @@ def _side_effect_contract(
         not problems,
         "; ".join(problems + evidence) or "No side-effect violations",
         "side-effect-contract",
+        assertion_id="synthetic:side-effect-contract:local",
     )
 
 
@@ -253,15 +275,31 @@ def grade(case: dict[str, Any], baseline: HarborBaseline) -> tuple[list[Assertio
     deferred = {int(index) for index in case.get("deferred") or []}
     should_trigger = bool(case.get("should_trigger", True))
     pre, post, has_git, baseline_trusted = _runtime_state(workspace, baseline)
-    grader = DeterministicGrader(pre_state=pre, post_state=post)
+    verifier_files_dir = _tests_dir() / "verifier_files"
+    grader = DeterministicGrader(
+        pre_state=pre,
+        post_state=post,
+        allow_host_exec=True,
+        run_as_unprivileged=True,
+        verifier_files_dir=verifier_files_dir if verifier_files_dir.is_dir() else None,
+    )
     if pre is not None and post is not None:
         grader.pre_state = pre
         grader.post_state = post
+
+    # Ensure /logs/verifier cannot be tampered with by unprivileged command_passes commands.
+    reward_dir = Path("/logs/verifier")
+    if reward_dir.exists():
+        try:
+            reward_dir.chmod(0o700)
+        except OSError:
+            pass
 
     results: list[AssertionResult] = []
     details: list[dict[str, Any]] = []
     for index, assertion in enumerate(assertions):
         text = assertion_text(assertion)
+        aid = resolve_assertion_id(assertion, index)
         if index in deferred:
             result = _result(
                 text,
@@ -269,6 +307,7 @@ def grade(case: dict[str, Any], baseline: HarborBaseline) -> tuple[list[Assertio
                 "Output-derived assertion; graded by the importer",
                 "deferred",
                 skipped=True,
+                assertion_id=aid,
             )
         else:
             structured = _structured(assertion)
@@ -294,10 +333,12 @@ def grade(case: dict[str, Any], baseline: HarborBaseline) -> tuple[list[Assertio
                     workspace=workspace,
                     should_trigger=should_trigger,
                 )
+            result.assertion_id = aid
         results.append(result)
         details.append(
             {
                 "index": index,
+                "assertion_id": result.assertion_id,
                 "text": result.text,
                 "passed": result.passed,
                 "skipped": result.skipped,
@@ -322,6 +363,7 @@ def grade(case: dict[str, Any], baseline: HarborBaseline) -> tuple[list[Assertio
         details.append(
             {
                 "index": len(assertions),
+                "assertion_id": contract_result.assertion_id,
                 "text": contract_result.text,
                 "passed": contract_result.passed,
                 "skipped": contract_result.skipped,

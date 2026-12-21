@@ -165,7 +165,8 @@ class TestClaudeCodeHarnessBuildCommand:
             "claude",
             "-p",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--dangerously-skip-permissions",
             "fix it",
         ]

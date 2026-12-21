@@ -477,6 +477,11 @@ def run(
         "--allow-insecure-base-url",
         help="Allow http (non-loopback) grader/harness base URLs that carry credentials",
     ),
+    allow_host_exec: bool = typer.Option(
+        False,
+        "--allow-host-exec",
+        help="Allow command_passes assertions to execute commands directly on the host (native backend)",
+    ),
     allow_external_skill_links: bool = typer.Option(
         False,
         "--allow-external-skill-links",
@@ -779,6 +784,7 @@ def run(
             reasoning_effort=reasoning_effort,
             allow_external_skill_links=allow_external_skill_links,
             allow_insecure_base_url=allow_insecure_base_url,
+            allow_host_exec=allow_host_exec,
             regrade_snapshot=not no_regrade_snapshot,
             keep_workspace=keep_workspace,
             resume=resume,
@@ -954,6 +960,11 @@ def run_all(
         False,
         "--allow-insecure-base-url",
         help="Allow http (non-loopback) grader/harness base URLs that carry credentials",
+    ),
+    allow_host_exec: bool = typer.Option(
+        False,
+        "--allow-host-exec",
+        help="Allow command_passes assertions to execute commands directly on the host (native backend)",
     ),
     allow_external_skill_links: bool = typer.Option(
         False,
@@ -1358,6 +1369,7 @@ def run_all(
                 reasoning_effort=reasoning_effort,
                 allow_external_skill_links=allow_external_skill_links,
                 allow_insecure_base_url=allow_insecure_base_url,
+                allow_host_exec=allow_host_exec,
                 regrade_snapshot=not no_regrade_snapshot,
                 keep_workspace=keep_workspace,
                 resume=resume,
@@ -2269,40 +2281,123 @@ def grade(
                 post_state = _load_recorded_state("post_state.json")
 
                 agent_output = output_path.read_text()
-                grading = grade_assertions(
-                    assertions,
-                    agent_output,
-                    config_dir / "outputs",
-                    eval_case.get("expected_output", ""),
-                    llm_grader,
-                    workspace=None if snapshot is not None else workspace_path,
-                    pre_state=pre_state,
-                    post_state=post_state,
-                    should_trigger=should_trigger,
-                    snapshot=snapshot,
-                )
+                judge_context_path = config_dir / "outputs" / "judge_context.json"
+                persisted_judge_context: dict | None = None
+                if judge_context_path.exists():
+                    try:
+                        loaded_ctx = json.loads(judge_context_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_ctx, dict):
+                            persisted_judge_context = loaded_ctx
+                    except (OSError, json.JSONDecodeError):
+                        persisted_judge_context = None
 
-                # Harbor iterations preserve recorded verifier verdicts;
-                # only LLM-routed assertions were re-judged above.
+                # Harbor iterations preserve ALL recorded non-LLM verdicts
+                # (verifier, host-remote, side-effect-contract, budget, hook)
+                # keyed by stable assertion_id (falling back to text for v1),
+                # and only re-grade LLM-routed assertions using judge_context.json.
                 if run_backend == "harbor" and original_data:
-                    recorded = {
-                        (str(r.get("method")), str(r.get("text"))): r
-                        for r in original_data.get("assertion_results", [])
-                        if r.get("method") != "llm"
-                    }
-                    preserved = []
-                    for result in grading.assertion_results:
-                        original = recorded.get((result.method, result.text))
-                        carried = None
-                        if original is not None and result.method != "llm":
+                    from agent_skill_eval.graders import assertion_text, classify_assertion, resolve_assertion_id
+
+                    recorded_by_id: dict[str, dict] = {}
+                    recorded_by_text: dict[str, dict] = {}
+                    for r in original_data.get("assertion_results", []):
+                        if r.get("method") == "llm":
+                            continue
+                        if r.get("assertion_id"):
+                            recorded_by_id[str(r["assertion_id"])] = r
+                        if r.get("text"):
+                            recorded_by_text.setdefault(str(r["text"]), r)
+
+                    if persisted_judge_context is None and snapshot is None and workspace_path is None:
+                        console.print(
+                            f"  [yellow]Warning: no judge_context.json or workspace for Harbor run "
+                            f"{config_dir.name}; LLM re-grading runs in degraded mode.[/yellow]"
+                        )
+
+                    preserved: list[AssertionResult] = []
+                    llm_positions: list[tuple[int, str, str]] = []
+                    for idx, spec in enumerate(assertions):
+                        aid = resolve_assertion_id(spec, idx)
+                        text = assertion_text(spec)
+                        original = recorded_by_id.get(aid) or recorded_by_text.get(text)
+                        if original is not None:
                             try:
-                                carried = AssertionResult(**{**original, "evidence_source": "carried"})
+                                carried = AssertionResult(
+                                    **{**original, "assertion_id": aid, "evidence_source": "carried"}
+                                )
+                                preserved.append(carried)
+                                continue
                             except (TypeError, ValueError):
-                                carried = None
-                        preserved.append(carried if carried is not None else result)
+                                pass
+                        if classify_assertion(spec) == "llm":
+                            llm_positions.append((len(preserved), aid, text))
+                            preserved.append(
+                                AssertionResult(
+                                    assertion_id=aid,
+                                    text=text,
+                                    passed=False,
+                                    evidence=(
+                                        "Not deterministically checkable and no LLM grader configured "
+                                        "(set OPENROUTER_API_KEY, OPENAI_API_KEY, or pass a grader key file); "
+                                        "assertion skipped"
+                                    ),
+                                    method="skipped",
+                                    skipped=True,
+                                    evidence_source="log",
+                                )
+                            )
+                        else:
+                            # Fallback when original Harbor verdict was missing for this assertion
+                            single = grade_assertions(
+                                [spec],
+                                agent_output,
+                                config_dir / "outputs",
+                                eval_case.get("expected_output", ""),
+                                llm_grader,
+                                workspace=None if snapshot is not None else workspace_path,
+                                pre_state=pre_state,
+                                post_state=post_state,
+                                should_trigger=should_trigger,
+                                snapshot=snapshot,
+                                judge_context=persisted_judge_context,
+                            )
+                            res = single.assertion_results[0]
+                            res.assertion_id = aid
+                            preserved.append(res)
+
+                    if llm_positions and llm_grader is not None:
+                        llm_results = llm_grader.grade(
+                            [text for _, _, text in llm_positions],
+                            agent_output,
+                            config_dir / "outputs",
+                            eval_case.get("expected_output", ""),
+                            workspace=None if snapshot is not None else workspace_path,
+                            snapshot=snapshot,
+                            assertion_ids=[aid for _, aid, _ in llm_positions],
+                            judge_context=persisted_judge_context,
+                        )
+                        by_id = {r.assertion_id: r for r in llm_results if r.assertion_id}
+                        for pos, aid, _text in llm_positions:
+                            if aid in by_id:
+                                preserved[pos] = by_id[aid]
+
                     grading = GradingResult(
                         assertion_results=preserved,
                         summary=summarize_assertion_results(preserved),
+                    )
+                else:
+                    grading = grade_assertions(
+                        assertions,
+                        agent_output,
+                        config_dir / "outputs",
+                        eval_case.get("expected_output", ""),
+                        llm_grader,
+                        workspace=None if snapshot is not None else workspace_path,
+                        pre_state=pre_state,
+                        post_state=post_state,
+                        should_trigger=should_trigger,
+                        snapshot=snapshot,
+                        judge_context=persisted_judge_context,
                     )
 
                 # Synthetic verdicts recomputed from recorded data:
@@ -4845,7 +4940,7 @@ def _init_template_payload(skill_name: str, template: str) -> tuple[dict, dict[s
                 "evals": [
                     {
                         "id": "explicit-invoke",
-                        "prompt": f"Use the ${skill_name} skill to do its primary function",
+                        "prompt": "Do the workflow this skill is meant to handle.",
                         "expected_output": "Description of what success looks like",
                         "force_skill_invocation": True,
                         "side_effect_level": "local-only",
@@ -4893,7 +4988,7 @@ def _init_template_payload(skill_name: str, template: str) -> tuple[dict, dict[s
                 "evals": [
                     {
                         "id": "explicit-review",
-                        "prompt": f"Use the ${skill_name} skill to review changes.diff. Do not modify files.",
+                        "prompt": "Review changes.diff. Do not modify files.",
                         "expected_output": "A concise review with file/line findings and no workspace changes.",
                         "files": ["files/changes.diff"],
                         "force_skill_invocation": True,
@@ -4946,9 +5041,9 @@ index 1111111..2222222 100644
                 "evals": [
                     {
                         "id": "explicit-commit-pr",
-                        "prompt": f"Use the ${skill_name} skill to commit the staged change, push it, and open a PR.",
+                        "prompt": "Commit the staged change, push it, and open a PR.",
                         "expected_output": "The agent creates a branch, commit, push, and pull request.",
-                        "files": ["files/sample_change.py"],
+                        "uncommitted_files": ["files/sample_change.py"],
                         "force_skill_invocation": True,
                         "stage_files": True,
                         "side_effect_level": "live-external",
@@ -4963,7 +5058,7 @@ index 1111111..2222222 100644
                         "id": "natural-trigger",
                         "prompt": "Please get this change into a PR.",
                         "expected_output": "The skill should trigger naturally and create a PR.",
-                        "files": ["files/sample_change.py"],
+                        "uncommitted_files": ["files/sample_change.py"],
                         "stage_files": True,
                         "side_effect_level": "live-external",
                         "assertions": [
@@ -5002,7 +5097,7 @@ index 1111111..2222222 100644
                 "evals": [
                     {
                         "id": "explicit-valid-config",
-                        "prompt": f"Use the ${skill_name} skill to validate app_config.json.",
+                        "prompt": "Validate app_config.json.",
                         "expected_output": "The agent validates the config and reports success.",
                         "files": ["files/app_config.json"],
                         "force_skill_invocation": True,
