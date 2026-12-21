@@ -857,12 +857,20 @@ class EvalRunner:
         if self.runs > 1:
             workspace_name += f"-r{run_index}"
         try:
-            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+            workspace = self.workspace_mgr.create_workspace(
+                workspace_name,
+                fixture_files,
+                local_remote=eval_case.local_remote,
+            )
         except Exception as e:
             # One retry on infra failure (e.g. transient clone/git error);
             # a second failure propagates as a run error.
             record("workspace_create_retry", error=str(e)[:200])
-            workspace = self.workspace_mgr.create_workspace(workspace_name, fixture_files)
+            workspace = self.workspace_mgr.create_workspace(
+                workspace_name,
+                fixture_files,
+                local_remote=eval_case.local_remote,
+            )
         record("workspace_created", path=str(workspace), fixture_count=len(fixture_files))
 
         snapshot_fixture_files = dict(fixture_files)

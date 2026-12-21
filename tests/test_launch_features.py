@@ -312,7 +312,7 @@ class TestHarnessResilience:
 class TestValidateCommand:
     def test_valid_suite(self):
         runner = CliRunner()
-        result = runner.invoke(app, ["validate", str(REPO_ROOT / "examples/write-release-notes/evals/evals.json")])
+        result = runner.invoke(app, ["validate", str(REPO_ROOT / "examples/policy-changelog/evals/evals.json")])
         assert result.exit_code == 0, result.output
         assert "Valid" in result.output
 
@@ -484,7 +484,10 @@ class TestListCommand:
         runner = CliRunner()
         result = runner.invoke(app, ["list", "--root", str(REPO_ROOT)])
         assert result.exit_code == 0, result.output
-        assert "write-release-notes" in result.output
+        assert "policy-changelog" in result.output
+        assert "debug-regression" in result.output
+        assert "security-pr-review" in result.output
+        assert "validate-config" in result.output
         assert "commit-push-pr" in result.output
 
 

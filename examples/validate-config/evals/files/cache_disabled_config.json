@@ -1,0 +1,11 @@
+{
+  "service_name": "svc-batch-loader",
+  "port": 9443,
+  "log_level": "info",
+  "max_retries": 3,
+  "environment": "prod",
+  "features": {
+    "cache_enabled": false,
+    "cache_ttl_seconds": 30
+  }
+}

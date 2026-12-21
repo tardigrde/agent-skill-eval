@@ -25,8 +25,8 @@ from agent_skill_eval.cli.common import (
 )
 from agent_skill_eval.cli.grade_cmd import grade
 from agent_skill_eval.cli.ops_cmd import cleanup, doctor
-from agent_skill_eval.cli.report_cmd import archive_run, compare, portfolio, report, report_all, status
-from agent_skill_eval.cli.run_cmd import export_harbor, rerun_failed, run, run_all
+from agent_skill_eval.cli.report_cmd import archive_run, compare, diagnose, portfolio, report, report_all, status
+from agent_skill_eval.cli.run_cmd import export_harbor, rerun_failed, run, run_all, trigger_eval
 from agent_skill_eval.cli.suite_cmd import init, list_suites, validate, validate_all
 from agent_skill_eval.discovery import (
     DISCOVERY_IGNORED_DIRS,
@@ -78,6 +78,7 @@ __all__ = [
     "cleanup",
     "compare",
     "console",
+    "diagnose",
     "doctor",
     "export_harbor",
     "grade",
@@ -91,6 +92,7 @@ __all__ = [
     "run",
     "run_all",
     "status",
+    "trigger_eval",
     "validate",
     "validate_all",
 ]

@@ -281,14 +281,22 @@ def _rule_units(skill_text: str) -> list[str]:
             continue
         if in_fence:
             continue
-        line = stripped.lstrip("#>-* ").strip()
+        if stripped.startswith("#"):
+            if buffer:
+                units.append(buffer)
+                buffer = ""
+            continue
+        line = stripped.lstrip(">-* ").strip()
         if not line:
             if buffer:
                 units.append(buffer)
                 buffer = ""
             continue
         buffer = f"{buffer} {line}".strip()
-        if buffer.endswith((".", ":", ";")):
+        if buffer.endswith(":"):
+            buffer = ""
+            continue
+        if buffer.endswith((".", ";")):
             units.append(buffer)
             buffer = ""
     if buffer:

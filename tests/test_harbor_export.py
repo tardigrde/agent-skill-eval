@@ -15,8 +15,8 @@ EVALS = FIXTURES / "evals" / "format-json.json"
 SKILL = FIXTURES / "skills" / "format-json"
 GOLDEN = FIXTURES / "harbor" / "golden"
 REPO = Path(__file__).parents[1]
-EXAMPLE_EVALS = REPO / "examples" / "fix-failing-tests" / "evals" / "evals.json"
-EXAMPLE_SKILL = REPO / "skills" / "fix-failing-tests"
+EXAMPLE_EVALS = REPO / "examples" / "debug-regression" / "evals" / "evals.json"
+EXAMPLE_SKILL = REPO / "skills" / "debug-regression"
 
 
 def _export(tmp_path: Path):
@@ -164,17 +164,11 @@ def test_example_suite_exports_with_fixtures(tmp_path: Path):
     assert len(manifest.cases) == 4
     assert len(manifest.tasks) == 5
     task = tmp_path / "example" / "tasks" / "case-implicit-invoke"
-    assert (task / "environment" / "fixtures" / "calculator.py").is_file()
+    assert (task / "environment" / "fixtures" / "billing" / "invoice.py").is_file()
+    assert (task / "environment" / "fixtures" / "tests" / "test_invoice.py").is_file()
+    assert not (task / "environment" / "fixtures" / "test_hidden_regressions.py").exists()
+    assert (task / "tests" / "verifier_files" / "test_hidden_regressions.py").is_file()
     assert "COPY fixtures/ /app/" in (task / "environment" / "Dockerfile").read_text()
-
-    pairs = [
-        ("task.toml", "fix-failing-tests/task.toml"),
-        ("instruction.md", "fix-failing-tests/instruction.md"),
-        ("environment/Dockerfile", "fix-failing-tests/environment/Dockerfile"),
-        ("tests/baseline.json", "fix-failing-tests/tests/baseline.json"),
-    ]
-    for produced, golden in pairs:
-        assert (task / produced).read_text() == (GOLDEN / golden).read_text(), produced
 
 
 @pytest.mark.skipif(shutil.which("harbor") is None, reason="harbor is not installed")

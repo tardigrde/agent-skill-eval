@@ -12,6 +12,7 @@ from rich.table import Table
 
 from agent_skill_eval.cli.app import app, console
 from agent_skill_eval.reports import (
+    FAILURE_BUCKETS,
     _archive_report_markdown,
     _changed_skill_files,
     _compare_rows,
@@ -34,6 +35,8 @@ from agent_skill_eval.reports import (
     _run_all_rows,
     _run_all_summary_line,
     _warn_schema_version,
+    diagnose_iteration,
+    render_diagnosis_markdown,
 )
 from agent_skill_eval.reports.html import (
     _html,
@@ -701,3 +704,73 @@ def status(
         failures = [r for r in records if r.get("exit_code") != 0]
         state = f"[red]{len(failures)} failed[/red]" if failures else "ok"
         console.print(f"hooks ({stage}): {len(records)} ran, {state}")
+
+
+@app.command()
+def diagnose(
+    workspace: Path = typer.Option(
+        ...,
+        "--workspace",
+        "-w",
+        help="Path to an iteration directory or skill workspace containing iteration-* dirs",
+    ),
+    iteration: Optional[int] = typer.Option(None, "--iteration", "-i", help="Iteration number (default: latest)"),
+    fmt: str = typer.Option("table", "--format", "-f", help="Output format: table, markdown, or json"),
+):
+    """Classify failed and errored runs into actionable failure buckets."""
+    if fmt not in ("table", "markdown", "json"):
+        console.print(f"[red]Unknown format: {fmt}. Choose 'table', 'markdown', or 'json'.[/red]")
+        raise typer.Exit(1)
+    if not workspace.exists():
+        console.print(f"[red]Workspace not found: {workspace}[/red]")
+        raise typer.Exit(1)
+
+    if (workspace / "evals_meta.json").is_file() or any(workspace.glob("eval-*")):
+        iter_dir = workspace
+    elif iteration is not None:
+        iter_dir = workspace / f"iteration-{iteration}"
+    else:
+        iters = sorted((p for p in workspace.glob("iteration-*") if p.is_dir()), key=_iteration_suffix)
+        if not iters:
+            console.print(f"[red]No iteration directories found in {workspace}[/red]")
+            raise typer.Exit(1)
+        iter_dir = iters[-1]
+
+    if not iter_dir.exists():
+        console.print(f"[red]Iteration directory not found: {iter_dir}[/red]")
+        raise typer.Exit(1)
+
+    payload = diagnose_iteration(iter_dir)
+    if fmt == "json":
+        print(json.dumps(payload, indent=2))
+        return
+    if fmt == "markdown":
+        print(render_diagnosis_markdown(payload), end="")
+        return
+
+    console.print(
+        f"[bold]Diagnosis[/bold] {iter_dir} — "
+        f"{payload['passed_runs']}/{payload['total_runs']} passed, {payload['failed_runs']} failed/errored"
+    )
+    bucket_table = Table(title="Failure Buckets")
+    bucket_table.add_column("Bucket", style="cyan")
+    bucket_table.add_column("Count", justify="right")
+    for bucket in FAILURE_BUCKETS:
+        count = int(payload["bucket_counts"].get(bucket, 0))
+        if count > 0:
+            bucket_table.add_row(bucket, str(count))
+    if payload["failed_runs"] == 0:
+        bucket_table.add_row("(none)", "0")
+    console.print(bucket_table)
+
+    if payload["items"]:
+        detail_table = Table(title="Failed / Errored Runs")
+        detail_table.add_column("Bucket", style="red")
+        detail_table.add_column("Eval", style="cyan")
+        detail_table.add_column("Agent", style="magenta")
+        detail_table.add_column("Arm")
+        detail_table.add_column("Reason")
+        for item in payload["items"]:
+            arm = "with_skill" if item["with_skill"] else "without_skill"
+            detail_table.add_row(item["bucket"], str(item["eval_id"]), item["agent"], arm, item["reason"])
+        console.print(detail_table)

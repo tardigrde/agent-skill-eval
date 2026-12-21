@@ -1,0 +1,6 @@
+previous_version: v3.1.0
+
+111aaaa security(parser): bound YAML alias expansion to fix CVE-2026-2209 (INT-4410)
+222bbbb fix(cli): handle empty config paths without crashing on runner01.corp.internal
+333cccc chore(deps): update dev linter rules
+444dddd test(parser): add fuzz corpus seed files

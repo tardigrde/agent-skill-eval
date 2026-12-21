@@ -48,6 +48,7 @@ from agent_skill_eval.reports import (
 )
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.summary import build_summary_from_artifacts, load_summary
+from agent_skill_eval.trigger_eval import run_trigger_eval
 from agent_skill_eval.validation import EvalSuiteValidationError, load_and_validate_suite
 
 
@@ -1295,4 +1296,100 @@ def rerun_failed(
         )
 
     if any_failed:
+        raise typer.Exit(1)
+
+
+@app.command(name="trigger-eval")
+def trigger_eval(
+    skill: Path = typer.Option(..., "--skill", "-s", help="Path to skill directory containing SKILL.md"),
+    prompts: Path = typer.Option(..., "--prompts", "-p", help="Path to trigger prompts JSON/JSONL or evals.json"),
+    out: Path = typer.Option(
+        Path.cwd() / "eval-workspace" / "trigger-eval",
+        "--out",
+        "-o",
+        help="Output directory for trigger-eval.json and trigger-eval.md",
+    ),
+    agent: str = typer.Option("opencode", "--agent", "-a", help=f"Agent to benchmark: {AGENT_CHOICES}"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Explicit model for the agent"),
+    harness_base_url: Optional[str] = typer.Option(None, "--harness-base-url", help="Custom API base URL"),
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        "-P",
+        help="Named profile from ase.toml / ~/.config/agent-skill-eval/config.toml, or built-in 'opencode'",
+    ),
+    timeout: int = typer.Option(120, "--timeout", help="Per-prompt timeout in seconds"),
+    concurrency: int = typer.Option(2, "--concurrency", "-c", help="Concurrent trigger probes"),
+    min_precision: Optional[float] = typer.Option(None, "--min-precision", help="Fail if precision falls below this"),
+    min_recall: Optional[float] = typer.Option(None, "--min-recall", help="Fail if recall falls below this"),
+    allow_external_skill_links: bool = typer.Option(
+        False,
+        "--allow-external-skill-links",
+        help="Allow skill files that symlink outside the skill directory",
+    ),
+):
+    """Benchmark skill trigger precision and recall with 95% Wilson intervals."""
+    if not skill.exists():
+        console.print(f"[red]Skill path not found: {skill}[/red]")
+        raise typer.Exit(1)
+    if not prompts.exists():
+        console.print(f"[red]Prompts file not found: {prompts}[/red]")
+        raise typer.Exit(1)
+
+    agent_type = _parse_agent_type_options([agent])[0]
+    resolved_profile = _resolve_cli_profile(profile)
+    effective_model = model
+    effective_base_url = harness_base_url
+    if resolved_profile is not None:
+        if effective_model is None:
+            effective_model = resolved_profile.agent_models.get(agent_type.value)
+        if (
+            effective_model is None
+            and resolved_profile.grader_source == "opencode"
+            and agent_type == AgentType.OPENCODE
+        ):
+            grader_info = _grader_settings(
+                grader_model="",
+                grader_base_url=None,
+                grader_key_file=None,
+                profile=resolved_profile,
+            )
+            ep = grader_info.get("opencode_endpoint")
+            if ep is not None:
+                effective_model = ep.full_model
+        if effective_base_url is None and resolved_profile.harness_base_url:
+            effective_base_url = resolved_profile.harness_base_url
+
+    report = run_trigger_eval(
+        skill_path=skill,
+        prompts_path=prompts,
+        out_dir=out,
+        agent=agent_type,
+        model=effective_model,
+        base_url=effective_base_url,
+        timeout=timeout,
+        concurrency=concurrency,
+        allow_external_skill_links=allow_external_skill_links,
+    )
+    m = report["metrics"]
+    table = Table(title=f"Trigger Eval — {report['skill_name']} ({agent_type.value})")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", justify="right")
+    table.add_row("Cases", str(m["total"]))
+    table.add_row("TP / FP / TN / FN", f"{m['tp']} / {m['fp']} / {m['tn']} / {m['fn']}")
+    table.add_row("Unknown / Errors", f"{m['unknown']} / {m['errors']}")
+    table.add_row("Precision", f"{m['precision']:.1%}" if m["precision"] is not None else "n/a")
+    table.add_row("Recall", f"{m['recall']:.1%}" if m["recall"] is not None else "n/a")
+    table.add_row("F1", f"{m['f1']:.1%}" if m["f1"] is not None else "n/a")
+    console.print(table)
+    console.print(f"[green]Wrote {out / 'trigger-eval.json'} and {out / 'trigger-eval.md'}[/green]")
+
+    failed_gate = False
+    if min_precision is not None and (m["precision"] is None or m["precision"] < min_precision):
+        console.print(f"[red]Precision {m['precision']} below --min-precision {min_precision}[/red]")
+        failed_gate = True
+    if min_recall is not None and (m["recall"] is None or m["recall"] < min_recall):
+        console.print(f"[red]Recall {m['recall']} below --min-recall {min_recall}[/red]")
+        failed_gate = True
+    if failed_gate:
         raise typer.Exit(1)

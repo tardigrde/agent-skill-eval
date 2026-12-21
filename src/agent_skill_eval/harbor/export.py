@@ -53,6 +53,7 @@ HARBOR_FIELD_CLASSIFICATION: dict[str, str] = {
     "should_trigger": "supported",
     "force_skill_invocation": "supported",
     "stage_files": "supported",
+    "local_remote": "supported",
     "side_effect_level": "supported",
     # Split support: verifier grades the local part in-container, the
     # host importer grades the remote part.
@@ -241,6 +242,7 @@ def export_suite(
                     workdir=workdir,
                     task_version=task_version,
                     live=live,
+                    local_remote=case.local_remote,
                 ),
             )
             _write(task_dir / "instruction.md", render_instruction(case.prompt, prefix))
@@ -253,6 +255,7 @@ def export_suite(
                     has_uncommitted=has_uncommitted,
                     stage_files=case.stage_files,
                     prebuilt_base=bool(prebuilt_env_image),
+                    local_remote=case.local_remote,
                 ),
             )
             tests_dir = task_dir / "tests"

@@ -1,0 +1,4 @@
+{
+  "service_name": "svc-broken",
+  "port": 9100,
+  "log_level": "info",

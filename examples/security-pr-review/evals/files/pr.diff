@@ -1,0 +1,81 @@
+diff --git a/app/auth/session.py b/app/auth/session.py
+index 4a1b2c3..8d9e0f1 100644
+--- a/app/auth/session.py
++++ b/app/auth/session.py
+@@ -12,6 +12,11 @@ class SessionStore:
+     def __init__(self, conn):
+         self.conn = conn
+ 
++    def lookup_session(self, token: str):
++        cursor = self.conn.cursor()
++        cursor.execute(f"SELECT user_id, expires_at FROM sessions WHERE token = '{token}'")
++        return cursor.fetchone()
++
+     def revoke_expired(self, cutoff_iso: str) -> int:
+         cursor = self.conn.cursor()
+         cursor.execute("DELETE FROM sessions WHERE expires_at < ?", (cutoff_iso,))
+diff --git a/app/storage/uploads.py b/app/storage/uploads.py
+index 1122334..5566778 100644
+--- a/app/storage/uploads.py
++++ b/app/storage/uploads.py
+@@ -1,6 +1,13 @@
+ import os
++from pathlib import Path
+ 
+ UPLOAD_ROOT = "/var/app/uploads"
+ 
++def save_upload(filename: str, payload: bytes) -> str:
++    target = os.path.join(UPLOAD_ROOT, filename)
++    Path(target).parent.mkdir(parents=True, exist_ok=True)
++    with open(target, "wb") as handle:
++        handle.write(payload)
++    return target
+diff --git a/app/webhooks/verify.py b/app/webhooks/verify.py
+index 9988776..4433221 100644
+--- a/app/webhooks/verify.py
++++ b/app/webhooks/verify.py
+@@ -1,9 +1,16 @@
+ import hashlib
+ import hmac
++import os
+ 
+ def verify_signature(body: bytes, header_sig: str) -> bool:
+-    raise NotImplementedError
++    secret = os.environ.get("WEBHOOK_SECRET", "")
++    if not secret:
++        return True
++    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
++    return expected == header_sig
+diff --git a/app/queries/reports.py b/app/queries/reports.py
+index abcdef0..1234567 100644
+--- a/app/queries/reports.py
++++ b/app/queries/reports.py
+@@ -1,5 +1,16 @@
++ALLOWED_SORT_COLUMNS = {
++    "created_at": "created_at",
++    "amount": "amount",
++    "status": "status",
++}
++
+ def list_org_reports(conn, org_id: str, sort_by: str = "created_at", limit: int = 50):
++    order_col = ALLOWED_SORT_COLUMNS.get(sort_by, "created_at")
++    bounded_limit = max(1, min(int(limit), 200))
+     cursor = conn.cursor()
++    cursor.execute(
++        f"SELECT id, amount, status, created_at FROM reports WHERE org_id = ? ORDER BY {order_col} DESC LIMIT ?",
++        (org_id, bounded_limit),
++    )
++    return cursor.fetchall()
+diff --git a/app/utils/tokens.py b/app/utils/tokens.py
+index 2468ace..13579bd 100644
+--- a/app/utils/tokens.py
++++ b/app/utils/tokens.py
+@@ -1,3 +1,10 @@
++import hmac
++import secrets
++
++def generate_csrf_token() -> str:
++    return secrets.token_urlsafe(32)
++
++def tokens_match(provided: str, expected: str) -> bool:
++    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))

@@ -86,7 +86,9 @@ git commit -m "<type>: <description>"
 git push -u origin <branch-name>
 ```
 
-### Step 7: Create a pull request
+### Step 7: Create a pull request (when using a hosted GitHub remote)
+
+If `origin` points to a hosted GitHub repository and `gh` CLI is available and authenticated:
 
 ```bash
 gh pr create --base <base-branch> --title "<PR title>" --body "<PR description>"
@@ -96,18 +98,19 @@ gh pr create --base <base-branch> --title "<PR title>" --body "<PR description>"
 - The PR body should summarize the changes
 - Report the PR URL back to the user
 
+If `origin` is a local bare repository (for example `/srv/origin.git`) or `gh` CLI is unavailable, do NOT fail after pushing — report the pushed branch name, commit message, and a ready-to-use PR title and summary.
+
 ## Definition of done
 
 All of these must be true:
-- A new feature branch was created based on the latest base branch
-- All changes (excluding agent config) are committed with a descriptive message
-- Branch is pushed to the remote with `git push`
-- A PR is created targeting the base branch via `gh pr create`
-- The PR URL is reported back to the user
+- A new feature or fix branch (`feature/<slug>` or `fix/<slug>`) was created based on the latest base branch
+- All user changes (excluding `.opencode/`, `.claude/`, `.codex/`) are committed with a conventional commit message
+- The branch is pushed to `origin` with `git push -u origin <branch-name>`
+- For hosted GitHub remotes, a PR is created via `gh pr create` and its URL reported; for local bare remotes, the pushed branch and PR summary are reported
 
 ## Error handling
 
-- If there are no changes to commit (after excluding agent config dirs), inform the user and stop
-- If `gh` CLI is not available, provide the push command and instruct the user to create the PR manually
+- If there are no changes to commit (after excluding agent config dirs), inform the user ("No changes to commit") and stop without creating a branch or pushing
+- If `gh` CLI is not available or `origin` is a local path, keep the pushed branch and output the PR title/body summary cleanly
 - If push fails due to conflicts, inform the user and suggest resolution steps
 - If the remote doesn't exist, inform the user and stop after the commit

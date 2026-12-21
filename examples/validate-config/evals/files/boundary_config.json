@@ -1,0 +1,11 @@
+{
+  "service_name": "svc-edge-01",
+  "port": 9000,
+  "log_level": "error",
+  "max_retries": 5,
+  "environment": "prod",
+  "features": {
+    "cache_enabled": true,
+    "cache_ttl_seconds": 300
+  }
+}

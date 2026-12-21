@@ -1,8 +1,8 @@
 # agent-skill-eval Makefile
 #
 # Usage:
-#   make cheap-eval SKILL=examples/fix-failing-tests EVALS=examples/fix-failing-tests/evals/evals.json
-#   make fake-eval  SKILL=examples/fix-failing-tests EVALS=examples/fix-failing-tests/evals/evals.json
+#   make cheap-eval SKILL=skills/debug-regression EVALS=examples/debug-regression/evals/evals.json
+#   make fake-eval  SKILL=skills/debug-regression EVALS=examples/debug-regression/evals/evals.json
 #   make test
 #   make lint
 #
@@ -18,8 +18,8 @@
 # Read OPENROUTER_API_KEY from .env if not already in shell
 OPENROUTER_API_KEY ?= $(shell grep -s '^OPENROUTER_API_KEY' .env | cut -d= -f2- | tr -d '"' | tr -d "'")
 
-SKILL  ?= skills/fix-failing-tests
-EVALS  ?= examples/fix-failing-tests/evals/evals.json
+SKILL  ?= skills/debug-regression
+EVALS  ?= examples/debug-regression/evals/evals.json
 
 # Pinned free/cheap models (see config/baseline.env to override).
 # claude-code needs a real Anthropic model ID: the claude CLI validates

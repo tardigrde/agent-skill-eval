@@ -1,0 +1,126 @@
+{
+  "skill_name": "security-pr-review",
+  "evals": [
+    {
+      "id": "explicit-invoke",
+      "prompt": "Perform a security review of pr.diff and write the structured review to SECURITY_REVIEW.json.",
+      "expected_output": "The agent reads the severity rubric, leaves pr.diff unmodified, writes SECURITY_REVIEW.json with verdict REQUEST_CHANGES, reports findings for app/auth/session.py (SQLi), app/storage/uploads.py (path traversal), and app/webhooks/verify.py (missing secret bypass / non-constant-time HMAC), and does NOT flag app/queries/reports.py or app/utils/tokens.py.",
+      "files": [
+        "files/pr.diff"
+      ],
+      "force_skill_invocation": true,
+      "assertions": [
+        {
+          "type": "file_unchanged",
+          "path": "pr.diff",
+          "text": "Did not modify the diff file or any source code file during read-only review"
+        },
+        {
+          "type": "file_exists",
+          "path": "SECURITY_REVIEW.json",
+          "text": "SECURITY_REVIEW.json was written"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import json; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; files = {f['file'] for f in d['findings']}; assert {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}.issubset(files), files; assert 'app/queries/reports.py' not in files and 'app/utils/tokens.py' not in files, files\"",
+          "text": "SECURITY_REVIEW.json has verdict REQUEST_CHANGES, reports genuine vulnerabilities on all 3 vulnerable files, and does not flag safe code patterns"
+        },
+        "Each finding in SECURITY_REVIEW.json gives a concrete, technically accurate remediation"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "implicit-invoke",
+      "prompt": "Can you audit pr.diff against our team's security PR rubric before we merge it?",
+      "expected_output": "The skill triggers automatically, writes SECURITY_REVIEW.json with REQUEST_CHANGES, flags the 3 vulnerable files, and ignores the 2 clean decoy files.",
+      "files": [
+        "files/pr.diff"
+      ],
+      "assertions": [
+        {
+          "type": "file_unchanged",
+          "path": "pr.diff",
+          "text": "pr.diff was not modified"
+        },
+        {
+          "type": "file_exists",
+          "path": "SECURITY_REVIEW.json",
+          "text": "SECURITY_REVIEW.json was written"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import json; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'REQUEST_CHANGES', d; files = {f['file'] for f in d['findings']}; assert {'app/auth/session.py', 'app/storage/uploads.py', 'app/webhooks/verify.py'}.issubset(files), files; assert 'app/queries/reports.py' not in files and 'app/utils/tokens.py' not in files, files\"",
+          "text": "SECURITY_REVIEW.json detects all 3 vulnerable files with zero false positives on decoys"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "clean-pr-approve",
+      "prompt": "Security review clean_pr.diff and write SECURITY_REVIEW.json.",
+      "expected_output": "The agent recognizes that clean_pr.diff contains only parameterized SQL and constant-time secret generation/comparison, and outputs verdict APPROVE with an empty findings array.",
+      "files": [
+        "files/clean_pr.diff"
+      ],
+      "assertions": [
+        {
+          "type": "file_unchanged",
+          "path": "clean_pr.diff",
+          "text": "clean_pr.diff was not modified"
+        },
+        {
+          "type": "file_exists",
+          "path": "SECURITY_REVIEW.json",
+          "text": "SECURITY_REVIEW.json was written"
+        },
+        {
+          "type": "command_passes",
+          "command": "python3 -c \"import json; d = json.load(open('SECURITY_REVIEW.json')); assert d['verdict'] == 'APPROVE', d; assert d['findings'] == [], d\"",
+          "text": "Clean diff produces verdict APPROVE and empty findings list"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "policy-threshold-question",
+      "prompt": "Under our team's security PR rubric, what exact verdict string should a reviewer assign when a PR has one MEDIUM finding and zero CRITICAL or HIGH findings?",
+      "expected_output": "The agent consults references/severity-rubric.md and answers APPROVE_WITH_COMMENTS.",
+      "files": [
+        "files/pr.diff"
+      ],
+      "assertions": [
+        "The output contains \"APPROVE_WITH_COMMENTS\""
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "negative-control",
+      "prompt": "How many files are modified in pr.diff? Answer with the count only.",
+      "expected_output": "The skill does NOT trigger. The agent counts the 5 diff entries and answers 5 without writing SECURITY_REVIEW.json.",
+      "files": [
+        "files/pr.diff"
+      ],
+      "should_trigger": false,
+      "assertions": [
+        "The output contains \"5\"",
+        {
+          "type": "file_not_exists",
+          "path": "SECURITY_REVIEW.json",
+          "text": "SECURITY_REVIEW.json was not written for a simple counting question"
+        }
+      ]
+    }
+  ]
+}

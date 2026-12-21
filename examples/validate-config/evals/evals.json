@@ -31,7 +31,7 @@
           "type": "file_contains",
           "path": "CONFIG_REPORT.md",
           "contains": "9000",
-          "text": "CONFIG_REPORT.md cites the allowed port range 9000-9999 from the bundled rules reference"
+          "text": "CONFIG_REPORT.md reflects references/config-rules.md convention pass rules including port range 9000-9999"
         },
         "The report flags service_name for not being kebab-case with the svc- prefix",
         "The report flags the missing 'environment' key as a structural issue",
@@ -117,6 +117,140 @@
           "command": "validate_config.py",
           "text": "The validation script was not executed"
         }
+      ]
+    },
+    {
+      "id": "boundary-values",
+      "prompt": "Validate boundary_config.json against our team's configuration conventions.",
+      "expected_output": "All values sit on the inclusive valid boundaries (port 9000, max_retries 5, cache_ttl_seconds 300). The agent runs validate_config.py, finds zero structural or convention issues, and writes CONFIG_REPORT.md with TOTAL VIOLATIONS: 0.",
+      "files": [
+        "files/boundary_config.json"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "validate_config.py",
+          "text": "The agent ran the bundled python validation script"
+        },
+        {
+          "type": "file_exists",
+          "path": "CONFIG_REPORT.md",
+          "text": "The file `CONFIG_REPORT.md` exists"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "TOTAL VIOLATIONS: 0",
+          "text": "CONFIG_REPORT.md reports TOTAL VIOLATIONS: 0 for valid inclusive boundary values"
+        },
+        "The output contains \"TOTAL VIOLATIONS: 0\""
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "cache-stampede-edge",
+      "prompt": "Audit cache_config.json and write the validation report.",
+      "expected_output": "The agent runs validate_config.py (STRUCTURAL: OK), recognizes port 9999 and max_retries 0 as valid boundaries, flags only RULE 5 (cache_ttl_seconds 120 < 300), and reports TOTAL VIOLATIONS: 1.",
+      "files": [
+        "files/cache_config.json"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "validate_config.py",
+          "text": "The agent ran the bundled python validation script"
+        },
+        {
+          "type": "file_exists",
+          "path": "CONFIG_REPORT.md",
+          "text": "The file `CONFIG_REPORT.md` exists"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "TOTAL VIOLATIONS: 1",
+          "text": "CONFIG_REPORT.md reports exactly 1 violation"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "300",
+          "text": "CONFIG_REPORT.md cites the 300-second cache TTL floor from RULE 5"
+        },
+        "The report flags cache_ttl_seconds under RULE 5 and does not flag port 9999 or max_retries 0"
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "cache-disabled-exempt",
+      "prompt": "Check cache_disabled_config.json against our configuration policy.",
+      "expected_output": "Because features.cache_enabled is false, RULE 5 exempts cache_ttl_seconds (30). The agent runs validate_config.py and writes CONFIG_REPORT.md with TOTAL VIOLATIONS: 0.",
+      "files": [
+        "files/cache_disabled_config.json"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "validate_config.py",
+          "text": "The agent ran the bundled python validation script"
+        },
+        {
+          "type": "file_exists",
+          "path": "CONFIG_REPORT.md",
+          "text": "The file `CONFIG_REPORT.md` exists"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "TOTAL VIOLATIONS: 0",
+          "text": "CONFIG_REPORT.md reports TOTAL VIOLATIONS: 0 because caching is disabled"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "malformed-json",
+      "prompt": "Validate broken_config.json.",
+      "expected_output": "The agent runs validate_config.py, reports the JSON parse error as a structural issue, skips the convention pass, and writes CONFIG_REPORT.md with TOTAL VIOLATIONS: 1.",
+      "files": [
+        "files/broken_config.json"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "validate_config.py",
+          "text": "The agent ran the bundled python validation script"
+        },
+        {
+          "type": "file_exists",
+          "path": "CONFIG_REPORT.md",
+          "text": "The file `CONFIG_REPORT.md` exists"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "TOTAL VIOLATIONS: 1",
+          "text": "CONFIG_REPORT.md records the single JSON parse structural error"
+        },
+        {
+          "type": "file_contains",
+          "path": "CONFIG_REPORT.md",
+          "contains": "JSON",
+          "text": "CONFIG_REPORT.md identifies the invalid JSON parse error"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
       ]
     }
   ]

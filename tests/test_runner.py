@@ -849,21 +849,20 @@ class TestCleanupWorkspaceScope:
 
 
 class TestExampleNegativeControl:
-    def test_negative_control_has_inverted_assertions(self):
-        """The example negative-control eval must include branch/commit/PR
-        assertions so that inverted grading actually catches accidental
-        triggering."""
+    def test_negative_control_checks_no_branch_or_push(self):
+        """The example negative-control eval must assert no branch was created
+        or pushed to origin so accidental triggering is caught deterministically."""
         examples_dir = Path(__file__).parent.parent / "examples" / "commit-push-pr" / "evals"
         with open(examples_dir / "evals.json") as f:
             data = json.load(f)
 
         negative = next(e for e in data["evals"] if e["id"] == "negative-control")
         assert negative["should_trigger"] is False
-        assertions = " ".join(negative["assertions"]).lower()
-        assert "branch" in assertions, "negative-control must assert branch was not created"
-        assert "commit" in assertions, "negative-control must assert commit was not created"
-        assert "pull request" in assertions, "negative-control must assert PR was not created"
-        assert "push" in assertions, "negative-control must assert push did not happen"
+        assert negative.get("local_remote") is True
+        texts = [a["text"] if isinstance(a, dict) else a for a in negative["assertions"]]
+        joined = " ".join(texts).lower()
+        assert "branch" in joined, "negative-control must assert no branch was created"
+        assert "push" in joined, "negative-control must assert nothing was pushed"
 
 
 class TestComputeBenchmark:

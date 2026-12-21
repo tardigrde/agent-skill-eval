@@ -71,6 +71,11 @@
           "title": "Stage Files",
           "type": "boolean"
         },
+        "local_remote": {
+          "default": false,
+          "title": "Local Remote",
+          "type": "boolean"
+        },
         "side_effect_level": {
           "default": "local-only",
           "enum": [

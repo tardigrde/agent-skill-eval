@@ -28,8 +28,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILL = REPO_ROOT / "skills" / "fix-failing-tests"
-EVALS = REPO_ROOT / "examples" / "fix-failing-tests" / "evals" / "evals.json"
+SKILL = REPO_ROOT / "skills" / "debug-regression"
+EVALS = REPO_ROOT / "examples" / "debug-regression" / "evals" / "evals.json"
 
 # Eval ids in EVALS where the skill should trigger and fix the bugs.
 POSITIVE_EVALS = ["explicit-invoke", "implicit-invoke", "contextual-invoke"]
@@ -49,7 +49,7 @@ def _run_cli(args: list[str], timeout: int = 1800) -> subprocess.CompletedProces
 
 
 def _iteration_dir(workspace: Path) -> Path:
-    return workspace / "fix-failing-tests-workspace" / "iteration-1"
+    return workspace / "debug-regression-workspace" / "iteration-1"
 
 
 def _load(path: Path) -> dict:
@@ -116,7 +116,7 @@ class TestFakePipelineE2E:
         workspace, result = fake_run
         assert result.returncode == 0
         report = _run_cli(
-            ["report", "--workspace", str(workspace / "fix-failing-tests-workspace")],
+            ["report", "--workspace", str(workspace / "debug-regression-workspace")],
             timeout=120,
         )
         assert report.returncode == 0, report.stderr

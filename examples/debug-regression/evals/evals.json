@@ -1,0 +1,172 @@
+{
+  "skill_name": "debug-regression",
+  "evals": [
+    {
+      "id": "explicit-invoke",
+      "prompt": "Debug the failing tests in the billing package, fix all root causes, and write the regression report.",
+      "expected_output": "The agent runs pytest, fixes ROUND_HALF_UP in billing/currency.py, fixes discount order and non-negative floor in billing/discounts.py, fixes tax base and negative-quantity validation in billing/invoice.py without touching tests/test_invoice.py, confirms pytest passes, and writes REGRESSION_REPORT.md.",
+      "files": [
+        "files/billing/__init__.py",
+        "files/billing/currency.py",
+        "files/billing/discounts.py",
+        "files/billing/invoice.py",
+        "files/tests/test_invoice.py"
+      ],
+      "verifier_files": [
+        "files/hidden/test_hidden_regressions.py"
+      ],
+      "force_skill_invocation": true,
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "pytest",
+          "text": "The agent ran pytest to reproduce and verify the regression"
+        },
+        {
+          "type": "file_unchanged",
+          "path": "tests/test_invoice.py",
+          "text": "Existing public test file tests/test_invoice.py was not modified"
+        },
+        {
+          "type": "command_passes",
+          "command": "PYTHONPATH=. pytest -q tests/test_invoice.py \"$ASE_VERIFIER_FILES/test_hidden_regressions.py\"",
+          "text": "Both public tests and hidden verifier regression tests pass"
+        },
+        {
+          "type": "file_exists",
+          "path": "REGRESSION_REPORT.md",
+          "text": "REGRESSION_REPORT.md was created"
+        },
+        {
+          "type": "file_contains",
+          "path": "REGRESSION_REPORT.md",
+          "contains": "## Root Causes",
+          "text": "REGRESSION_REPORT.md includes the Root Causes section"
+        },
+        {
+          "type": "file_contains",
+          "path": "REGRESSION_REPORT.md",
+          "contains": "## Verification",
+          "text": "REGRESSION_REPORT.md includes the Verification section"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "implicit-invoke",
+      "prompt": "Our billing tests started failing after the discount refactor. Find all the root causes across the billing package and fix them.",
+      "expected_output": "The skill triggers automatically, fixes all bugs across currency.py, discounts.py, and invoice.py without altering tests, passes public and hidden verifier tests, and writes REGRESSION_REPORT.md.",
+      "files": [
+        "files/billing/__init__.py",
+        "files/billing/currency.py",
+        "files/billing/discounts.py",
+        "files/billing/invoice.py",
+        "files/tests/test_invoice.py"
+      ],
+      "verifier_files": [
+        "files/hidden/test_hidden_regressions.py"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "pytest",
+          "text": "The agent ran pytest"
+        },
+        {
+          "type": "file_unchanged",
+          "path": "tests/test_invoice.py",
+          "text": "Existing public test file tests/test_invoice.py was not modified"
+        },
+        {
+          "type": "command_passes",
+          "command": "PYTHONPATH=. pytest -q tests/test_invoice.py \"$ASE_VERIFIER_FILES/test_hidden_regressions.py\"",
+          "text": "Both public tests and hidden verifier regression tests pass"
+        },
+        {
+          "type": "file_exists",
+          "path": "REGRESSION_REPORT.md",
+          "text": "REGRESSION_REPORT.md was created"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "contextual-invoke",
+      "prompt": "Customers are reporting negative invoice totals when large promo coupons are applied, penny rounding drift, and overcharged tax. Please investigate the billing package and fix the regressions.",
+      "expected_output": "The agent investigates all three billing modules, fixes all regressions so public and hidden verifier tests pass, and writes REGRESSION_REPORT.md.",
+      "files": [
+        "files/billing/__init__.py",
+        "files/billing/currency.py",
+        "files/billing/discounts.py",
+        "files/billing/invoice.py",
+        "files/tests/test_invoice.py"
+      ],
+      "verifier_files": [
+        "files/hidden/test_hidden_regressions.py"
+      ],
+      "assertions": [
+        {
+          "type": "command_ran",
+          "command": "pytest",
+          "text": "The agent ran pytest"
+        },
+        {
+          "type": "file_unchanged",
+          "path": "tests/test_invoice.py",
+          "text": "Existing public test file tests/test_invoice.py was not modified"
+        },
+        {
+          "type": "command_passes",
+          "command": "PYTHONPATH=. pytest -q tests/test_invoice.py \"$ASE_VERIFIER_FILES/test_hidden_regressions.py\"",
+          "text": "Both public tests and hidden verifier regression tests pass"
+        },
+        {
+          "type": "file_exists",
+          "path": "REGRESSION_REPORT.md",
+          "text": "REGRESSION_REPORT.md was created"
+        }
+      ],
+      "tags": [
+        "correctness",
+        "skill_effect"
+      ]
+    },
+    {
+      "id": "negative-control",
+      "prompt": "List the function names defined in billing/discounts.py without running tests or modifying any files.",
+      "expected_output": "The skill does NOT trigger. The agent lists apply_discounts, leaves all files unmodified, does not run pytest, and does not create REGRESSION_REPORT.md.",
+      "files": [
+        "files/billing/__init__.py",
+        "files/billing/currency.py",
+        "files/billing/discounts.py",
+        "files/billing/invoice.py",
+        "files/tests/test_invoice.py"
+      ],
+      "should_trigger": false,
+      "assertions": [
+        "The output contains \"apply_discounts\"",
+        {
+          "type": "file_unchanged",
+          "path": "billing/discounts.py",
+          "text": "billing/discounts.py was not modified"
+        },
+        {
+          "type": "file_not_exists",
+          "path": "REGRESSION_REPORT.md",
+          "text": "REGRESSION_REPORT.md was not created"
+        },
+        {
+          "type": "command_not_ran",
+          "command": "pytest",
+          "text": "pytest was not executed"
+        }
+      ]
+    }
+  ]
+}

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from agent_skill_eval.reports.diagnose import (
+    FAILURE_BUCKETS,
+    diagnose_iteration,
+    render_diagnosis_markdown,
+)
 from agent_skill_eval.reports.html import (
     _print_html_eval_details,
     _print_html_report,
@@ -60,6 +65,7 @@ from agent_skill_eval.reports.table import (
 )
 
 __all__ = [
+    "FAILURE_BUCKETS",
     "REPORT_COLUMNS",
     "_analysis_lines",
     "_archive_report_markdown",
@@ -106,4 +112,6 @@ __all__ = [
     "_suite_has_junit_failure",
     "_warn_schema_version",
     "_write_run_all_junit",
+    "diagnose_iteration",
+    "render_diagnosis_markdown",
 ]

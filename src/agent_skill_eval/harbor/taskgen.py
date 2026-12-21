@@ -58,10 +58,12 @@ def render_task_toml(
     workdir: str,
     task_version: str,
     live: bool,
+    local_remote: bool = False,
 ) -> str:
+    artifacts = [workdir, "/srv/origin.git"] if local_remote else [workdir]
     lines = [
         'schema_version = "1.4"',
-        f"artifacts = {toml_list([workdir])}",
+        f"artifacts = {toml_list(artifacts)}",
         "",
         "[task]",
         f"name = {toml_string('skill-eval/' + task_name)}",
@@ -120,6 +122,7 @@ def render_environment_dockerfile(
     has_uncommitted: bool = False,
     stage_files: bool = False,
     prebuilt_base: bool = False,
+    local_remote: bool = False,
 ) -> str:
     lines = [f"FROM {base_image}"]
     if not prebuilt_base:
@@ -157,6 +160,15 @@ def render_environment_dockerfile(
             f"    && git -C {workdir} rev-parse HEAD > {workdir}/.git/eval-baseline",
         ]
     )
+    if local_remote:
+        lines.extend(
+            [
+                "",
+                "RUN git init --bare -q /srv/origin.git \\",
+                f"    && git -C {workdir} remote add origin /srv/origin.git \\",
+                f"    && git -C {workdir} push -q -u origin main",
+            ]
+        )
     if has_uncommitted:
         lines.extend(["", f"COPY uncommitted/ {workdir}/"])
         if stage_files:

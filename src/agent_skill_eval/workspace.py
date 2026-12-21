@@ -27,7 +27,13 @@ class WorkspaceManager:
         self._mirror_lock = threading.Lock()
         self._mirror_path: Path | None = None
 
-    def create_workspace(self, name: str, fixture_files: dict[str, Path] | None = None) -> Path:
+    def create_workspace(
+        self,
+        name: str,
+        fixture_files: dict[str, Path] | None = None,
+        *,
+        local_remote: bool = False,
+    ) -> Path:
         # Unique suffix per call: parallel suites (and parallel processes
         # sharing a base dir) must never share a workspace path, or their
         # rmtree/mkdir/git-init steps race each other.
@@ -53,8 +59,46 @@ class WorkspaceManager:
         else:
             self._commit_all(workspace, "Initial commit", allow_empty=True)
 
+        if local_remote and not self.source_repo:
+            self._attach_local_bare_remote(workspace)
+
         self.workspaces.append(workspace)
         return workspace
+
+    def _attach_local_bare_remote(self, workspace: Path) -> Path:
+        bare_remote = workspace.parent / f"{workspace.name}.origin.git"
+        if bare_remote.exists():
+            shutil.rmtree(bare_remote)
+        env = safe_git_env(workspace)
+        run_cmd(
+            ["git", "init", "--bare", "-q", str(bare_remote)],
+            cwd=workspace.parent,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        run_cmd(
+            ["git", "remote", "add", "origin", str(bare_remote)],
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        run_cmd(
+            ["git", "push", "-q", "-u", "origin", "HEAD"],
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        self.workspaces.append(bare_remote)
+        return bare_remote
 
     def copy_files(self, workspace: Path, fixture_files: dict[str, Path]) -> None:
         """Copy fixture files into an existing workspace without committing."""

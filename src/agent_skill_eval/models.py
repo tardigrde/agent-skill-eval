@@ -100,6 +100,10 @@ class EvalCase(BaseModel):
     should_trigger: bool = True
     force_skill_invocation: bool = False
     stage_files: bool = False
+    # Provision a local bare git remote (/srv/origin.git in Harbor with
+    # artifacts = [workdir, "/srv/origin.git"]; sibling bare repo in native)
+    # so git push / branch hygiene cases can be verified deterministically offline.
+    local_remote: bool = False
     side_effect_level: SideEffectLevel = "local-only"
     side_effect_contract: Optional[SideEffectContract] = None
     # Which question this case answers. ``correctness`` asks whether the
