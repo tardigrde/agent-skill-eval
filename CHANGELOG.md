@@ -6,6 +6,96 @@ from conventional commits; entries below it are curated by hand.
 
 <!-- version list -->
 
+## v0.25.0 (2026-12-21)
+
+### Bug Fixes
+
+- Harden security, Harbor parity, eval suites, and paired report tables
+  ([`aad6707`](https://github.com/tardigrde/agent-skill-eval/commit/aad6707b1ba52fbbfa0538e13380248303fa3f83))
+
+### Chores
+
+- **infra**: Establish Python 3.12 baseline, lint/type gates, and mandatory timeouts
+  ([`be2bd75`](https://github.com/tardigrde/agent-skill-eval/commit/be2bd751b28ae12d5b5790b59238aa619564ad0f))
+
+- **tests,harbor**: Organize tests by domain and forward proxy build args
+  ([`a3285e2`](https://github.com/tardigrde/agent-skill-eval/commit/a3285e2e8cae4057a36343db696f82941ce35ed8))
+
+### Continuous Integration
+
+- Retrigger checks after retargeting to main
+  ([`070e81e`](https://github.com/tardigrde/agent-skill-eval/commit/070e81ef696eb4fe3cf3231d5b2b241bb0a44e45))
+
+### Documentation
+
+- Correct test count in plan.md status (622)
+  ([`4faecbe`](https://github.com/tardigrde/agent-skill-eval/commit/4faecbeaecd7b874984d0ccf8aebf3c194f7265a))
+
+- Land plan.md with implementation status
+  ([`4206866`](https://github.com/tardigrde/agent-skill-eval/commit/42068666a97ac06df345145a2c61ac3fd07cde78))
+
+Records the stacked-PR implementation of the plan (#41-#47), the documented deviations
+  (case_bootstrap vs Newcombe, positive-only headline means), and the explicitly deferred items
+  (calibration corpus gate, Phase 4 item 28 remainder, Phase 5 splits/item 32, Harbor lint
+  CI/digest). Links plan.md and ADR 0002 from the README.
+
+- Update AGENTS.md and CONTRIBUTING.md for Python 3.12 and the modular layout
+  ([`732a568`](https://github.com/tardigrde/agent-skill-eval/commit/732a568b1b1e5966b36dd342a04c1deb915078c4))
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+### Features
+
+- **config**: Add OSS TOML profiles and generic OpenCode discovery
+  ([`50afd6d`](https://github.com/tardigrde/agent-skill-eval/commit/50afd6d02464ae3294fd0f9e6f94f9037e3da8c0))
+
+- **m5**: Harden eval suites, add local_remote, diagnose, and trigger-eval
+  ([`724958e`](https://github.com/tardigrde/agent-skill-eval/commit/724958e4cd65907670b076b83e088fe637dde477))
+
+- Add EvalCase.local_remote for deterministic offline bare-remote git testing in both native
+  workspaces and Harbor (artifacts = [workdir, /srv/origin.git]) - Add failure diagnosis buckets
+  (reports/diagnose.py) and 'ase diagnose' CLI - Add skill trigger precision/recall evaluator
+  (trigger_eval.py) with 95% Wilson intervals and 'ase trigger-eval' CLI - Expand validate-config to
+  8 cases, harden commit-push-pr offline, and replace toy suites with debug-regression,
+  security-pr-review, and policy-changelog (with hidden verifier_files and private policy
+  references) - Fix _rule_units heading/lead-in handling, regenerate evals.schema.json, and add full
+  mypy + validate-all --strict + harbor lint CI gates
+
+- **verifier**: Harden M1 correctness, dirty baselines, command_passes, and batched ID-keyed grading
+  ([`b78a0e1`](https://github.com/tardigrde/agent-skill-eval/commit/b78a0e173ed99375a47bb4e0f08b3029590da426))
+
+### Performance Improvements
+
+- **harbor**: Add shared cached Docker base images, parallel arms, concurrent grading, and native
+  mirror cache (M3)
+  ([`e4d9d10`](https://github.com/tardigrde/agent-skill-eval/commit/e4d9d10fc8b9af23df528e95afd23628c6de26f1))
+
+- Add backends/harbor/images.py for content-hashed local base images (ase-env:<hash>,
+  ase-verifier:<hash>) so per-task Dockerfiles skip repeated apt-get and pip installs while
+  preserving portable golden exports. - Run non-live (agent, arm) Harbor jobs concurrently while
+  dividing global trial concurrency and serializing runs with --source-repo or live cases. - Fix
+  Harbor job-name truncation to preserve agent/arm suffixes, scope exports and configs per run_id,
+  add exclusive iteration locks, and emit progress.jsonl events on Harbor runs. - Add concurrent
+  trial grading (--grader-concurrency) to harbor/importer.py and cli/grade_cmd.py, and support
+  run-all --backend harbor via ExecutionBackend. - Add origin-preserving bare mirror caching in
+  WorkspaceManager and skip remote gh/glab probes for static/local-only cases in EvalRunner.
+
+### Refactoring
+
+- Modularize CLI/graders/reports and introduce ExecutionBackend (M2)
+  ([`65fc997`](https://github.com/tardigrde/agent-skill-eval/commit/65fc997c74c6673bf049efbdeb6f9c5e1f08b636))
+
+- Add ExecutionBackend protocol, BackendCapabilities, RunRequest, RunResult, NativeBackend, and
+  HarborBackend under backends/ and route CLI run through it. - Split monolithic cli.py into
+  cli/{app,common,run_cmd,grade_cmd,report_cmd, suite_cmd,ops_cmd}, discovery.py, and
+  reports/{junit,metrics,table,markdown,html}. - Split monolithic graders/__init__.py into
+  graders/{registry,deterministic, llm_judge} while preserving public facade exports and test
+  monkeypatch hooks. - Replace hardcoded file list in harbor/export.py:_copy_grader with full
+  shutil.copytree copy excluding bytecode caches. - Execute failed reruns by default in rerun-failed
+  and add --dry-run flag. - Eliminate all deferred intra-package imports and achieve clean mypy
+  typing across all 58 source modules.
+
+
 ## v0.24.0 (2026-12-14)
 
 ### Continuous Integration
