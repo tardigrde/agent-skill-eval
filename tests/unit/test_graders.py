@@ -8,8 +8,7 @@ import pytest
 
 from agent_skill_eval.graders import DeterministicGrader, grade_assertions
 from agent_skill_eval.models import GitStateSnapshot, StructuredAssertion
-
-from .conftest import _init_git_workspace
+from tests.conftest import _init_git_workspace
 
 
 def _snapshot(ws: Path) -> GitStateSnapshot:

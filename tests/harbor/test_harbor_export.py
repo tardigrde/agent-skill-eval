@@ -10,11 +10,11 @@ import pytest
 from agent_skill_eval.harbor import SUPPORTED_HARBOR_MINOR, harbor_version, require_harbor
 from agent_skill_eval.harbor.export import export_suite
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 EVALS = FIXTURES / "evals" / "format-json.json"
 SKILL = FIXTURES / "skills" / "format-json"
 GOLDEN = FIXTURES / "harbor" / "golden"
-REPO = Path(__file__).parents[1]
+REPO = Path(__file__).parents[2]
 EXAMPLE_EVALS = REPO / "examples" / "debug-regression" / "evals" / "evals.json"
 EXAMPLE_SKILL = REPO / "skills" / "debug-regression"
 

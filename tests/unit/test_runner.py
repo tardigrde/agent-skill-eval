@@ -852,7 +852,7 @@ class TestExampleNegativeControl:
     def test_negative_control_checks_no_branch_or_push(self):
         """The example negative-control eval must assert no branch was created
         or pushed to origin so accidental triggering is caught deterministically."""
-        examples_dir = Path(__file__).parent.parent / "examples" / "commit-push-pr" / "evals"
+        examples_dir = Path(__file__).parents[2] / "examples" / "commit-push-pr" / "evals"
         with open(examples_dir / "evals.json") as f:
             data = json.load(f)
 

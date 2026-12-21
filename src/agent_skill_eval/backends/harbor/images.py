@@ -107,12 +107,24 @@ def _image_exists(docker_bin: str, tag: str) -> bool:
     return result.returncode == 0
 
 
+_PROXY_BUILD_ARGS = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+
+
+def _proxy_build_args() -> list[str]:
+    args: list[str] = []
+    for key in _PROXY_BUILD_ARGS:
+        val = os.environ.get(key)
+        if val:
+            args.extend(["--build-arg", f"{key}={val}"])
+    return args
+
+
 def _build_image(docker_bin: str, tag: str, dockerfile_text: str) -> bool:
     with tempfile.TemporaryDirectory(prefix="ase-image-build-") as tmp:
         dockerfile_path = Path(tmp) / "Dockerfile"
         dockerfile_path.write_text(dockerfile_text, encoding="utf-8")
         result = run_cmd(
-            [docker_bin, "build", "-t", tag, "-f", str(dockerfile_path), tmp],
+            [docker_bin, "build", *_proxy_build_args(), "-t", tag, "-f", str(dockerfile_path), tmp],
             timeout=DEFAULT_HARBOR_JOB_TIMEOUT,
             capture_output=True,
             check=False,

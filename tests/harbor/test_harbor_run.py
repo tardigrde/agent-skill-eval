@@ -10,7 +10,7 @@ from agent_skill_eval.harbor.models import HarborCase, HarborExportManifest
 from agent_skill_eval.harbor.run import HarborRunOptions, _arm_task_names, _job_config, run_harbor
 from agent_skill_eval.models import AgentType
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 EVALS = FIXTURES / "evals" / "format-json.json"
 SKILL = FIXTURES / "skills" / "format-json"
 

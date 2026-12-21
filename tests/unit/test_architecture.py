@@ -20,7 +20,7 @@ from agent_skill_eval.cli import app
 from agent_skill_eval.harbor.export import _copy_grader
 from agent_skill_eval.models import AgentType
 
-SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "agent_skill_eval"
+SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_skill_eval"
 
 
 class TestLayeringAndImports:

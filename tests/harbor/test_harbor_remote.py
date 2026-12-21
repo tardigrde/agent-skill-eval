@@ -14,7 +14,7 @@ from agent_skill_eval.harbor.remote import (
     snapshot_remote,
 )
 from agent_skill_eval.models import GitStateSnapshot
-from tests.test_harbor_import import _manifest, _write_job
+from tests.harbor.test_harbor_import import _manifest, _write_job
 
 SHA = "a" * 40
 PUSHED = "The branch was pushed to the remote"

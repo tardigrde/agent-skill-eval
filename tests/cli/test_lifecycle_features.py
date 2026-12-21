@@ -19,7 +19,7 @@ from agent_skill_eval.harnesses import ClaudeCodeHarness, CodexHarness, OpenCode
 from agent_skill_eval.models import AgentType, BudgetConfig, EvalSuite, TimingData
 from agent_skill_eval.runner import compute_benchmark, compute_stats
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 SKILL = FIXTURES / "skills" / "format-json"
 EVALS = FIXTURES / "evals" / "format-json.json"
 ALL_EVAL_IDS = ["explicit-invoke", "negative-control", "content-contains"]

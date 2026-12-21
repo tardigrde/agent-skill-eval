@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 
 from agent_skill_eval.cli import app
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
 class TestSkillEvalCliSmoke:

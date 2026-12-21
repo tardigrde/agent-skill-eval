@@ -92,4 +92,4 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-      - run: pytest -v tests/test_cli_smoke.py
+      - run: pytest -v tests/cli/test_cli_smoke.py

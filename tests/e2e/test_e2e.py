@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL = REPO_ROOT / "skills" / "debug-regression"
 EVALS = REPO_ROOT / "examples" / "debug-regression" / "evals" / "evals.json"
 

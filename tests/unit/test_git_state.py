@@ -4,8 +4,7 @@ import json
 
 from agent_skill_eval.git_state import capture_git_state, github_repo_slug, repo_project_path, repo_provider, state_diff
 from agent_skill_eval.models import GitStateSnapshot
-
-from .conftest import _init_git_workspace
+from tests.conftest import _init_git_workspace
 
 
 def _make_snapshot(local_branches, remote_branches, current, head, commit_shas, remote_branch_heads=None):

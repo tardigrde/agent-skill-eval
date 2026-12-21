@@ -19,7 +19,7 @@ from agent_skill_eval.reports.diagnose import FAILURE_BUCKETS, diagnose_iteratio
 from agent_skill_eval.trigger_eval import load_trigger_cases, run_trigger_eval, wilson_interval
 from agent_skill_eval.workspace import WorkspaceManager
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_SUITES = [
     "commit-push-pr",
     "debug-regression",

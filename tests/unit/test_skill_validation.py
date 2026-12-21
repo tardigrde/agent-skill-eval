@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from agent_skill_eval.models import EvalCase
 
-SKILLS_DIR = Path(__file__).parent.parent / "skills"
+SKILLS_DIR = Path(__file__).parents[2] / "skills"
 REQUIRED_FIELDS = {"name", "description", "license", "compatibility"}
 VALID_AGENTS = {"opencode", "claude-code", "codex"}
 

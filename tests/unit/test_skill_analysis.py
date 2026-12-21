@@ -140,7 +140,7 @@ def test_tag_pass_rates():
     assert rates["skill_effect"] == 1.0
 
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
 def test_run_writes_and_compares_a_baseline(tmp_path):

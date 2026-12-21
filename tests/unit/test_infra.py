@@ -21,7 +21,7 @@ from agent_skill_eval.infra.logging import ROOT_LOGGER_NAME, configure_logging, 
 from agent_skill_eval.infra.signals import CancellationState, install_signal_handlers
 from agent_skill_eval.infra.subprocess import run_cmd
 
-SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "agent_skill_eval"
+SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_skill_eval"
 
 
 class TestLoggingInfra:

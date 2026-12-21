@@ -9,7 +9,7 @@ from agent_skill_eval.harbor.export import load_manifest
 from agent_skill_eval.harbor.importer import import_job
 from agent_skill_eval.harbor.models import HarborCase, HarborExportManifest
 
-FIXTURES = Path(__file__).parent / "fixtures" / "harbor"
+FIXTURES = Path(__file__).parents[1] / "fixtures" / "harbor"
 RECORDED_JOBS = FIXTURES / "jobs"
 RECORDED_EXPORT = FIXTURES / "export"
 

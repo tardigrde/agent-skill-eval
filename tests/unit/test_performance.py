@@ -26,7 +26,7 @@ from agent_skill_eval.models import AssertionResult, EvalCase, StructuredAsserti
 from agent_skill_eval.runner import _needs_remote_probe
 from agent_skill_eval.workspace import WorkspaceManager
 
-FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURES = Path(__file__).parents[1] / "fixtures"
 EVALS = FIXTURES / "evals" / "format-json.json"
 SKILL = FIXTURES / "skills" / "format-json"
 
@@ -56,13 +56,40 @@ class TestSharedCachedDockerImages:
 
         monkeypatch.setattr("agent_skill_eval.backends.harbor.images.run_cmd", fake_run_cmd)
         monkeypatch.delenv("ASE_DISABLE_IMAGE_CACHE", raising=False)
+        for proxy_key in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(proxy_key, raising=False)
 
         env_tag, verifier_tag = ensure_cached_images("python:3.12-slim", docker_bin="docker")
         assert env_tag == env_image_tag("python:3.12-slim")
         assert verifier_tag == verifier_image_tag()
         build_calls = [c for c in calls if c[1] == "build"]
         assert len(build_calls) == 1
-        assert build_calls[0][3] == verifier_tag
+        t_idx = build_calls[0].index("-t")
+        assert build_calls[0][t_idx + 1] == verifier_tag
+
+    def test_build_image_forwards_proxy_build_args(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[1:3] == ["image", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        monkeypatch.setattr("agent_skill_eval.backends.harbor.images.run_cmd", fake_run_cmd)
+        monkeypatch.delenv("ASE_DISABLE_IMAGE_CACHE", raising=False)
+        for proxy_key in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(proxy_key, raising=False)
+        monkeypatch.setenv("https_proxy", "http://proxy.internal:3128")
+        monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+
+        ensure_cached_images("python:3.12-slim", docker_bin="docker")
+        build_calls = [c for c in calls if c[1] == "build"]
+        assert build_calls
+        for cmd in build_calls:
+            assert "--build-arg" in cmd
+            assert "https_proxy=http://proxy.internal:3128" in cmd
+            assert "no_proxy=localhost,127.0.0.1" in cmd
 
     def test_export_with_prebuilt_images_skips_apt_and_pip(self, tmp_path: Path) -> None:
         export_suite(
@@ -95,7 +122,7 @@ class TestHarborOrchestrationAndHygiene:
         assert with_name != without_name
 
     def _write_timing_fake_harbor(self, tmp_path: Path) -> tuple[Path, Path, Path]:
-        from tests.test_harbor_run import _write_template
+        from tests.harbor.test_harbor_run import _write_template
 
         template = _write_template(tmp_path)
         events_log = tmp_path / "harbor-timing.jsonl"
@@ -232,7 +259,7 @@ result["config"]["agent"]["skills"] = ["/tmp/demo"] if with_skill else []
 
 class TestConcurrentGradingAndRunAllHarbor:
     def test_import_job_grades_trials_concurrently_with_one_batched_call_per_trial(self, tmp_path: Path) -> None:
-        from tests.test_harbor_run import _write_template
+        from tests.harbor.test_harbor_run import _write_template
 
         manifest = export_suite(evals_path=EVALS, skill_path=SKILL, out_dir=tmp_path / "export")
         template = _write_template(tmp_path)
@@ -303,7 +330,7 @@ class TestConcurrentGradingAndRunAllHarbor:
     def test_run_all_backend_harbor_runs_discovered_suites(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from tests.test_harbor_run import _write_template
+        from tests.harbor.test_harbor_run import _write_template
 
         repo = tmp_path / "repo"
         skill_dir = repo / "skills" / "format-json"

@@ -20,8 +20,8 @@ from agent_skill_eval.harnesses import ClaudeCodeHarness, CodexHarness, OpenCode
 from agent_skill_eval.models import AgentType, EvalSuite
 from agent_skill_eval.runner import compute_benchmark, compute_stats
 
-FIXTURES = Path(__file__).parent / "fixtures"
-REPO_ROOT = Path(__file__).parent.parent
+FIXTURES = Path(__file__).parents[1] / "fixtures"
+REPO_ROOT = Path(__file__).parents[2]
 
 
 def _result(agent: str, with_skill: bool, pass_rate: float, eval_id: str = "e1", total: int = 2) -> dict:

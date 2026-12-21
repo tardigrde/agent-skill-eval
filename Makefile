@@ -83,7 +83,7 @@ test:
 
 ## test-e2e: free end-to-end pipeline tests only (fake harness, no API calls)
 test-e2e:
-	uv run pytest -v tests/test_e2e.py -m "not live"
+	uv run pytest -v tests/e2e/test_e2e.py -m "not live"
 
 ## test-live: paid e2e tests against real agents + grader (claude-code, opencode, codex)
 test-live: export ASE_LIVE        = 1
@@ -95,7 +95,7 @@ test-live: export OPENCODE_MODEL         := $(OPENCODE_MODEL)
 test-live: export CODEX_MODEL            := $(CODEX_MODEL)
 test-live: export GRADER_MODEL           := $(GRADER_MODEL)
 test-live:
-	uv run pytest -v tests/test_e2e.py -m live
+	uv run pytest -v tests/e2e/test_e2e.py -m live
 
 ## lint: ruff check + format check
 lint:
