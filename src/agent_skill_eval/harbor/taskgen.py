@@ -119,20 +119,28 @@ def render_environment_dockerfile(
     has_fixtures: bool,
     has_uncommitted: bool = False,
     stage_files: bool = False,
+    prebuilt_base: bool = False,
 ) -> str:
-    lines = [
-        f"FROM {base_image}",
-        "",
-        "RUN if command -v apt-get >/dev/null 2>&1; then \\",
-        f"      apt-get update && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
-        "      && rm -rf /var/lib/apt/lists/*; \\",
-        "    elif command -v apk >/dev/null 2>&1; then \\",
-        f"      apk add --no-cache {_BASE_PACKAGES}; \\",
-        "    fi",
-        "",
-        f"RUN mkdir -p {workdir}",
-        f"WORKDIR {workdir}",
-    ]
+    lines = [f"FROM {base_image}"]
+    if not prebuilt_base:
+        lines.extend(
+            [
+                "",
+                "RUN if command -v apt-get >/dev/null 2>&1; then \\",
+                f"      apt-get update && apt-get install -y --no-install-recommends {_BASE_PACKAGES} \\",
+                "      && rm -rf /var/lib/apt/lists/*; \\",
+                "    elif command -v apk >/dev/null 2>&1; then \\",
+                f"      apk add --no-cache {_BASE_PACKAGES}; \\",
+                "    fi",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            f"RUN mkdir -p {workdir}",
+            f"WORKDIR {workdir}",
+        ]
+    )
     if has_fixtures:
         lines.extend(["", f"COPY fixtures/ {workdir}/"])
     lines.extend(
@@ -156,7 +164,17 @@ def render_environment_dockerfile(
     return "\n".join(lines) + "\n"
 
 
-def render_tests_dockerfile(*, workdir: str) -> str:
+def render_tests_dockerfile(*, workdir: str, prebuilt_verifier_image: str | None = None) -> str:
+    if prebuilt_verifier_image:
+        return "\n".join(
+            [
+                f"FROM {prebuilt_verifier_image}",
+                "",
+                f"WORKDIR {workdir}",
+                "COPY . /tests/",
+                "",
+            ]
+        )
     return "\n".join(
         [
             "FROM python:3.12-slim",

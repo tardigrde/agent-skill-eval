@@ -80,6 +80,8 @@ class HarborBackend:
             pricing=dict(request.pricing),
             source_repo=request.source_repo,
             grader_api=request.grader_api,
+            grader_concurrency=request.grader_concurrency,
+            use_image_cache=request.use_image_cache,
             allow_external_skill_links=request.allow_external_skill_links,
             allow_insecure_base_url=request.allow_insecure_base_url,
             force=request.force,

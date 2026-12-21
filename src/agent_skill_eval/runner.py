@@ -34,6 +34,7 @@ from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     LLMGrader,
     build_judge_context,
+    classify_assertion,
     grade_assertions,
     resolve_grader_api,
     summarize_assertion_results,
@@ -69,6 +70,23 @@ from agent_skill_eval.validation import EvalSuiteValidationReport, load_and_vali
 from agent_skill_eval.workspace import WorkspaceManager
 
 console = Console()
+
+
+def _needs_remote_probe(eval_case: EvalCase) -> bool:
+    """True when this case needs remote PR/MR probing via gh/glab."""
+    if eval_case.side_effect_level in {"live-safe", "live-external"}:
+        return True
+    contract = eval_case.side_effect_contract
+    if contract is not None and (not contract.allow_new_remote_branches or not contract.allow_new_review_requests):
+        return True
+    for assertion in eval_case.assertions:
+        if isinstance(assertion, str):
+            kind = classify_assertion(assertion)
+            if kind in {"pushed", "pr-created"}:
+                return True
+        elif assertion.type in {"no_push", "no_pr_created"}:
+            return True
+    return False
 
 
 def eval_case_hash(eval_case: EvalCase) -> str:
@@ -909,9 +927,10 @@ class EvalRunner:
         )
 
         prompt = self._build_prompt(eval_case, with_skill)
+        probe_repo = self.source_repo if (self.source_repo and _needs_remote_probe(eval_case)) else None
 
         self._emit("snapshot_started", **identity, phase="pre")
-        pre_state = capture_git_state(workspace, source_repo=self.source_repo)
+        pre_state = capture_git_state(workspace, source_repo=probe_repo)
         record("git_state_captured", phase="pre", current_branch=pre_state.current_branch, head_sha=pre_state.head_sha)
         write_json_atomic(output_dir / "pre_state.json", pre_state.model_dump())
 
@@ -955,7 +974,7 @@ class EvalRunner:
             record("budget_exceeded", violations=budget_violations)
 
         self._emit("snapshot_started", **identity, phase="post")
-        post_state = capture_git_state(workspace, source_repo=self.source_repo)
+        post_state = capture_git_state(workspace, source_repo=probe_repo)
         record(
             "git_state_captured",
             phase="post",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -90,6 +91,11 @@ def grade(
         "--evals",
         "-e",
         help="Optional evals.json; warns when a case/fixture fingerprint differs from the snapshot",
+    ),
+    grader_concurrency: int = typer.Option(
+        4,
+        "--grader-concurrency",
+        help="Max concurrent threads when re-grading multiple runs",
     ),
 ):
     """Re-grade existing eval results using saved eval metadata and state snapshots."""
@@ -246,15 +252,14 @@ def grade(
 
     fingerprint_warned_cases: set[str] = set()
     updated = 0
+
+    work_items: list[tuple[Path, str, dict[str, Any], Path, Path]] = []
     for eval_dir in sorted(workspace.glob("eval-*")):
         eval_id = _eval_id_for_dir(eval_dir)
         eval_case = eval_lookup.get(eval_id)
         if not eval_case:
             console.print(f"  [yellow]No metadata for {eval_dir.name}, skipping[/yellow]")
             continue
-
-        assertions = eval_case.get("assertions", [])
-        should_trigger = eval_case.get("should_trigger", True)
 
         for agent_dir in sorted(eval_dir.iterdir()):
             if not agent_dir.is_dir():
@@ -263,170 +268,137 @@ def grade(
                 output_path = config_dir / "outputs" / "output.txt"
                 if not output_path.exists():
                     continue
+                work_items.append((eval_dir, eval_id, eval_case, agent_dir, config_dir))
 
+    def _grade_one(item: tuple[Path, str, dict[str, Any], Path, Path]) -> tuple[str | None, list[str]]:
+        eval_dir, eval_id, eval_case, agent_dir, config_dir = item
+        messages: list[str] = []
+        assertions = eval_case.get("assertions", [])
+        should_trigger = eval_case.get("should_trigger", True)
+        output_path = config_dir / "outputs" / "output.txt"
+
+        workspace_path = None
+        run_backend = None
+        meta_path = config_dir / "run_meta.json"
+        if meta_path.exists():
+            try:
+                run_meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+                run_backend = run_meta_data.get("backend") or suite_meta.get("backend")
+                candidate = run_meta_data.get("workspace_path")
+                if candidate and Path(candidate).is_dir():
+                    workspace_path = Path(candidate)
+            except (OSError, json.JSONDecodeError):
                 workspace_path = None
-                run_backend = None
-                meta_path = config_dir / "run_meta.json"
-                if meta_path.exists():
-                    try:
-                        run_meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
-                        run_backend = run_meta_data.get("backend") or suite_meta.get("backend")
-                        last_run_backend = run_backend
-                        candidate = run_meta_data.get("workspace_path")
-                        if candidate and Path(candidate).is_dir():
-                            workspace_path = Path(candidate)
-                    except (OSError, json.JSONDecodeError):
-                        workspace_path = None
 
-                grading_path = config_dir / "grading.json"
+        grading_path = config_dir / "grading.json"
+        original_data = None
+        if grading_path.exists():
+            original_path = config_dir / "grading.original.json"
+            try:
+                original_data = json.loads(grading_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
                 original_data = None
-                if grading_path.exists():
-                    original_path = config_dir / "grading.original.json"
+                # Preserve even a corrupt original byte-for-byte.
+                if not original_path.exists():
                     try:
-                        original_data = json.loads(grading_path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        original_data = None
-                        # Preserve even a corrupt original byte-for-byte.
-                        if not original_path.exists():
-                            try:
-                                original_path.write_bytes(grading_path.read_bytes())
-                            except OSError:
-                                pass
-                    if original_data is not None and not original_path.exists():
-                        original_path.write_text(json.dumps(original_data, indent=2), encoding="utf-8")
-                # Diff baseline is the preserved original when present.
-                diff_baseline = original_data
-                preserved_original = config_dir / "grading.original.json"
-                if preserved_original.exists():
-                    try:
-                        diff_baseline = json.loads(preserved_original.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
+                        original_path.write_bytes(grading_path.read_bytes())
+                    except OSError:
                         pass
+            if original_data is not None and not original_path.exists():
+                original_path.write_text(json.dumps(original_data, indent=2), encoding="utf-8")
+        # Diff baseline is the preserved original when present.
+        diff_baseline = original_data
+        preserved_original = config_dir / "grading.original.json"
+        if preserved_original.exists():
+            try:
+                diff_baseline = json.loads(preserved_original.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
 
-                snapshot = load_snapshot(config_dir)
-                if snapshot is not None and eval_id not in fingerprint_warned_cases:
-                    fingerprint_warned_cases.add(eval_id)
-                    for warning in _fingerprint_warnings(snapshot["manifest"], eval_id):
-                        console.print(f"  [yellow]Fingerprint warning ({eval_id}): {warning}[/yellow]")
+        snapshot = load_snapshot(config_dir)
+        if snapshot is not None and eval_id not in fingerprint_warned_cases:
+            fingerprint_warned_cases.add(eval_id)
+            for warning in _fingerprint_warnings(snapshot["manifest"], eval_id):
+                messages.append(f"  [yellow]Fingerprint warning ({eval_id}): {warning}[/yellow]")
 
-                def _load_recorded_state(name: str, _config_dir: Path = config_dir) -> GitStateSnapshot | None:
-                    state_path = _config_dir / "outputs" / name
-                    if not state_path.exists():
-                        return None
+        def _load_recorded_state(name: str, _config_dir: Path = config_dir) -> GitStateSnapshot | None:
+            state_path = _config_dir / "outputs" / name
+            if not state_path.exists():
+                return None
+            try:
+                return GitStateSnapshot(**json.loads(state_path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError, ValueError):
+                return None
+
+        pre_state = _load_recorded_state("pre_state.json")
+        post_state = _load_recorded_state("post_state.json")
+
+        agent_output = output_path.read_text()
+        judge_context_path = config_dir / "outputs" / "judge_context.json"
+        persisted_judge_context: dict | None = None
+        if judge_context_path.exists():
+            try:
+                loaded_ctx = json.loads(judge_context_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_ctx, dict):
+                    persisted_judge_context = loaded_ctx
+            except (OSError, json.JSONDecodeError):
+                persisted_judge_context = None
+
+        # Harbor iterations preserve ALL recorded non-LLM verdicts
+        # (verifier, host-remote, side-effect-contract, budget, hook)
+        # keyed by stable assertion_id (falling back to text for v1),
+        # and only re-grade LLM-routed assertions using judge_context.json.
+        if run_backend == "harbor" and original_data:
+            recorded_by_id: dict[str, dict] = {}
+            recorded_by_text: dict[str, dict] = {}
+            for r in original_data.get("assertion_results", []):
+                if r.get("method") == "llm":
+                    continue
+                if r.get("assertion_id"):
+                    recorded_by_id[str(r["assertion_id"])] = r
+                if r.get("text"):
+                    recorded_by_text.setdefault(str(r["text"]), r)
+
+            if persisted_judge_context is None and snapshot is None and workspace_path is None:
+                messages.append(
+                    f"  [yellow]Warning: no judge_context.json or workspace for Harbor run "
+                    f"{config_dir.name}; LLM re-grading runs in degraded mode.[/yellow]"
+                )
+
+            preserved: list[AssertionResult] = []
+            llm_positions: list[tuple[int, str, str]] = []
+            for idx, spec in enumerate(assertions):
+                aid = resolve_assertion_id(spec, idx)
+                text = assertion_text(spec)
+                original = recorded_by_id.get(aid) or recorded_by_text.get(text)
+                if original is not None:
                     try:
-                        return GitStateSnapshot(**json.loads(state_path.read_text(encoding="utf-8")))
-                    except (OSError, json.JSONDecodeError, ValueError):
-                        return None
-
-                pre_state = _load_recorded_state("pre_state.json")
-                post_state = _load_recorded_state("post_state.json")
-
-                agent_output = output_path.read_text()
-                judge_context_path = config_dir / "outputs" / "judge_context.json"
-                persisted_judge_context: dict | None = None
-                if judge_context_path.exists():
-                    try:
-                        loaded_ctx = json.loads(judge_context_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded_ctx, dict):
-                            persisted_judge_context = loaded_ctx
-                    except (OSError, json.JSONDecodeError):
-                        persisted_judge_context = None
-
-                # Harbor iterations preserve ALL recorded non-LLM verdicts
-                # (verifier, host-remote, side-effect-contract, budget, hook)
-                # keyed by stable assertion_id (falling back to text for v1),
-                # and only re-grade LLM-routed assertions using judge_context.json.
-                if run_backend == "harbor" and original_data:
-                    recorded_by_id: dict[str, dict] = {}
-                    recorded_by_text: dict[str, dict] = {}
-                    for r in original_data.get("assertion_results", []):
-                        if r.get("method") == "llm":
-                            continue
-                        if r.get("assertion_id"):
-                            recorded_by_id[str(r["assertion_id"])] = r
-                        if r.get("text"):
-                            recorded_by_text.setdefault(str(r["text"]), r)
-
-                    if persisted_judge_context is None and snapshot is None and workspace_path is None:
-                        console.print(
-                            f"  [yellow]Warning: no judge_context.json or workspace for Harbor run "
-                            f"{config_dir.name}; LLM re-grading runs in degraded mode.[/yellow]"
+                        carried = AssertionResult(**{**original, "assertion_id": aid, "evidence_source": "carried"})
+                        preserved.append(carried)
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                if classify_assertion(spec) == "llm":
+                    llm_positions.append((len(preserved), aid, text))
+                    preserved.append(
+                        AssertionResult(
+                            assertion_id=aid,
+                            text=text,
+                            passed=False,
+                            evidence=(
+                                "Not deterministically checkable and no LLM grader configured "
+                                "(set OPENROUTER_API_KEY, OPENAI_API_KEY, or pass a grader key file); "
+                                "assertion skipped"
+                            ),
+                            method="skipped",
+                            skipped=True,
+                            evidence_source="log",
                         )
-
-                    preserved: list[AssertionResult] = []
-                    llm_positions: list[tuple[int, str, str]] = []
-                    for idx, spec in enumerate(assertions):
-                        aid = resolve_assertion_id(spec, idx)
-                        text = assertion_text(spec)
-                        original = recorded_by_id.get(aid) or recorded_by_text.get(text)
-                        if original is not None:
-                            try:
-                                carried = AssertionResult(
-                                    **{**original, "assertion_id": aid, "evidence_source": "carried"}
-                                )
-                                preserved.append(carried)
-                                continue
-                            except (TypeError, ValueError):
-                                pass
-                        if classify_assertion(spec) == "llm":
-                            llm_positions.append((len(preserved), aid, text))
-                            preserved.append(
-                                AssertionResult(
-                                    assertion_id=aid,
-                                    text=text,
-                                    passed=False,
-                                    evidence=(
-                                        "Not deterministically checkable and no LLM grader configured "
-                                        "(set OPENROUTER_API_KEY, OPENAI_API_KEY, or pass a grader key file); "
-                                        "assertion skipped"
-                                    ),
-                                    method="skipped",
-                                    skipped=True,
-                                    evidence_source="log",
-                                )
-                            )
-                        else:
-                            # Fallback when original Harbor verdict was missing for this assertion
-                            single = grade_assertions(
-                                [spec],
-                                agent_output,
-                                config_dir / "outputs",
-                                eval_case.get("expected_output", ""),
-                                llm_grader,
-                                workspace=None if snapshot is not None else workspace_path,
-                                pre_state=pre_state,
-                                post_state=post_state,
-                                should_trigger=should_trigger,
-                                snapshot=snapshot,
-                                judge_context=persisted_judge_context,
-                            )
-                            res = single.assertion_results[0]
-                            res.assertion_id = aid
-                            preserved.append(res)
-
-                    if llm_positions and llm_grader is not None:
-                        llm_results = llm_grader.grade(
-                            [text for _, _, text in llm_positions],
-                            agent_output,
-                            config_dir / "outputs",
-                            eval_case.get("expected_output", ""),
-                            workspace=None if snapshot is not None else workspace_path,
-                            snapshot=snapshot,
-                            assertion_ids=[aid for _, aid, _ in llm_positions],
-                            judge_context=persisted_judge_context,
-                        )
-                        by_id = {r.assertion_id: r for r in llm_results if r.assertion_id}
-                        for pos, aid, _text in llm_positions:
-                            if aid in by_id:
-                                preserved[pos] = by_id[aid]
-
-                    grading = GradingResult(
-                        assertion_results=preserved,
-                        summary=summarize_assertion_results(preserved),
                     )
                 else:
-                    grading = grade_assertions(
-                        assertions,
+                    # Fallback when original Harbor verdict was missing for this assertion
+                    single = grade_assertions(
+                        [spec],
                         agent_output,
                         config_dir / "outputs",
                         eval_case.get("expected_output", ""),
@@ -438,127 +410,179 @@ def grade(
                         snapshot=snapshot,
                         judge_context=persisted_judge_context,
                     )
+                    res = single.assertion_results[0]
+                    res.assertion_id = aid
+                    preserved.append(res)
 
-                # Synthetic verdicts recomputed from recorded data:
-                # side-effect contract from pre/post states, budget from
-                # timing.json + the recorded budget config.
-                contract_data = eval_case.get("side_effect_contract")
-                if contract_data and pre_state is not None and post_state is not None:
-                    try:
-                        contract = SideEffectContract(**contract_data)
-                    except ValueError:
-                        contract = None
-                    if contract is not None and not any(
-                        r.method == "side-effect-contract" for r in grading.assertion_results
-                    ):
-                        grading = apply_side_effect_contract(grading, contract, pre_state, post_state)
-                        for result in grading.assertion_results:
-                            if result.method == "side-effect-contract":
-                                result.evidence_source = "git-state"
-                if recorded_budget is not None and recorded_budget.enabled:
-                    timing_path = config_dir / "timing.json"
-                    if timing_path.exists():
-                        try:
-                            timing_obj = TimingData(**json.loads(timing_path.read_text(encoding="utf-8")))
-                        except (OSError, json.JSONDecodeError, ValueError):
-                            timing_obj = None
-                        if timing_obj is not None:
-                            violations = recorded_budget.violations(timing_obj)
-                            if (
-                                violations
-                                and recorded_budget.action != "warn"
-                                and not any(r.method == "budget" for r in grading.assertion_results)
-                            ):
-                                budget_result = AssertionResult(
-                                    text="The run stayed within its budget",
-                                    passed=False,
-                                    evidence="budget exceeded: " + "; ".join(violations),
-                                    method="budget",
-                                    evidence_source="log",
-                                )
-                                all_results = [*grading.assertion_results, budget_result]
-                                grading = GradingResult(
-                                    assertion_results=all_results,
-                                    summary=summarize_assertion_results(all_results),
-                                )
-
-                # Synthetic verdicts that could not be recomputed (e.g.
-                # Harbor contract verdicts with no recorded state files)
-                # are carried from the original grading rather than dropped.
-                if original_data:
-                    seen_synthetic = {(r.method, r.text) for r in grading.assertion_results}
-                    carried_synthetics = list(grading.assertion_results)
-                    for original in original_data.get("assertion_results", []):
-                        if original.get("method") not in {"side-effect-contract", "budget"}:
-                            continue
-                        key = (str(original.get("method")), str(original.get("text")))
-                        if key in seen_synthetic:
-                            continue
-                        seen_synthetic.add(key)
-                        try:
-                            carried_synthetics.append(AssertionResult(**{**original, "evidence_source": "carried"}))
-                        except (TypeError, ValueError):
-                            continue
-                    if len(carried_synthetics) != len(grading.assertion_results):
-                        grading = GradingResult(
-                            assertion_results=carried_synthetics,
-                            summary=summarize_assertion_results(carried_synthetics),
-                        )
-
-                # Hook verdicts are carried forward, tagged, never re-run
-                # or invented (dedupe by method+text).
-                if original_data:
-                    seen = {(r.method, r.text) for r in grading.assertion_results}
-                    carried_results = list(grading.assertion_results)
-                    for original in original_data.get("assertion_results", []):
-                        if original.get("method") != "hook":
-                            continue
-                        key = (str(original.get("method")), str(original.get("text")))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        try:
-                            carried_results.append(AssertionResult(**{**original, "evidence_source": "carried"}))
-                        except (TypeError, ValueError):
-                            continue
-                    if len(carried_results) != len(grading.assertion_results):
-                        grading = GradingResult(
-                            assertion_results=carried_results,
-                            summary=summarize_assertion_results(carried_results),
-                        )
-
-                if diff_baseline:
-
-                    def _status_of(entry: dict) -> str:
-                        if entry.get("skipped"):
-                            return "skipped"
-                        return "passed" if entry.get("passed") else "failed"
-
-                    def _result_status(result: AssertionResult) -> str:
-                        if result.skipped:
-                            return "skipped"
-                        return "passed" if result.passed else "failed"
-
-                    original_by_key = {
-                        (str(r.get("method")), str(r.get("text"))): _status_of(r)
-                        for r in diff_baseline.get("assertion_results", [])
-                    }
-                    for result in grading.assertion_results:
-                        key = (result.method, result.text)
-                        if key in original_by_key and original_by_key[key] != _result_status(result):
-                            console.print(
-                                f"    [yellow]changed: {markup_escape(result.text)!r} "
-                                f"{original_by_key[key]} -> {_result_status(result)} "
-                                f"({result.evidence_source})[/yellow]"
-                            )
-
-                write_json_atomic(grading_path, grading.model_dump())
-
-                console.print(
-                    f"  {eval_dir.name}/{agent_dir.name}/{config_dir.relative_to(agent_dir)}: "
-                    f"{grading.summary.passed}/{grading.summary.total} passed"
+            if llm_positions and llm_grader is not None:
+                llm_results = llm_grader.grade(
+                    [text for _, _, text in llm_positions],
+                    agent_output,
+                    config_dir / "outputs",
+                    eval_case.get("expected_output", ""),
+                    workspace=None if snapshot is not None else workspace_path,
+                    snapshot=snapshot,
+                    assertion_ids=[aid for _, aid, _ in llm_positions],
+                    judge_context=persisted_judge_context,
                 )
-                updated += 1
+                by_id = {r.assertion_id: r for r in llm_results if r.assertion_id}
+                for pos, aid, _text in llm_positions:
+                    if aid in by_id:
+                        preserved[pos] = by_id[aid]
+
+            grading = GradingResult(
+                assertion_results=preserved,
+                summary=summarize_assertion_results(preserved),
+            )
+        else:
+            grading = grade_assertions(
+                assertions,
+                agent_output,
+                config_dir / "outputs",
+                eval_case.get("expected_output", ""),
+                llm_grader,
+                workspace=None if snapshot is not None else workspace_path,
+                pre_state=pre_state,
+                post_state=post_state,
+                should_trigger=should_trigger,
+                snapshot=snapshot,
+                judge_context=persisted_judge_context,
+            )
+
+        # Synthetic verdicts recomputed from recorded data:
+        # side-effect contract from pre/post states, budget from
+        # timing.json + the recorded budget config.
+        contract_data = eval_case.get("side_effect_contract")
+        if contract_data and pre_state is not None and post_state is not None:
+            try:
+                contract = SideEffectContract(**contract_data)
+            except ValueError:
+                contract = None
+            if contract is not None and not any(r.method == "side-effect-contract" for r in grading.assertion_results):
+                grading = apply_side_effect_contract(grading, contract, pre_state, post_state)
+                for result in grading.assertion_results:
+                    if result.method == "side-effect-contract":
+                        result.evidence_source = "git-state"
+        if recorded_budget is not None and recorded_budget.enabled:
+            timing_path = config_dir / "timing.json"
+            if timing_path.exists():
+                try:
+                    timing_obj = TimingData(**json.loads(timing_path.read_text(encoding="utf-8")))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    timing_obj = None
+                if timing_obj is not None:
+                    violations = recorded_budget.violations(timing_obj)
+                    if (
+                        violations
+                        and recorded_budget.action != "warn"
+                        and not any(r.method == "budget" for r in grading.assertion_results)
+                    ):
+                        budget_result = AssertionResult(
+                            text="The run stayed within its budget",
+                            passed=False,
+                            evidence="budget exceeded: " + "; ".join(violations),
+                            method="budget",
+                            evidence_source="log",
+                        )
+                        all_results = [*grading.assertion_results, budget_result]
+                        grading = GradingResult(
+                            assertion_results=all_results,
+                            summary=summarize_assertion_results(all_results),
+                        )
+
+        # Synthetic verdicts that could not be recomputed (e.g.
+        # Harbor contract verdicts with no recorded state files)
+        # are carried from the original grading rather than dropped.
+        if original_data:
+            seen_synthetic = {(r.method, r.text) for r in grading.assertion_results}
+            carried_synthetics = list(grading.assertion_results)
+            for original in original_data.get("assertion_results", []):
+                if original.get("method") not in {"side-effect-contract", "budget"}:
+                    continue
+                key = (str(original.get("method")), str(original.get("text")))
+                if key in seen_synthetic:
+                    continue
+                seen_synthetic.add(key)
+                try:
+                    carried_synthetics.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                except (TypeError, ValueError):
+                    continue
+            if len(carried_synthetics) != len(grading.assertion_results):
+                grading = GradingResult(
+                    assertion_results=carried_synthetics,
+                    summary=summarize_assertion_results(carried_synthetics),
+                )
+
+        # Hook verdicts are carried forward, tagged, never re-run
+        # or invented (dedupe by method+text).
+        if original_data:
+            seen = {(r.method, r.text) for r in grading.assertion_results}
+            carried_results = list(grading.assertion_results)
+            for original in original_data.get("assertion_results", []):
+                if original.get("method") != "hook":
+                    continue
+                key = (str(original.get("method")), str(original.get("text")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    carried_results.append(AssertionResult(**{**original, "evidence_source": "carried"}))
+                except (TypeError, ValueError):
+                    continue
+            if len(carried_results) != len(grading.assertion_results):
+                grading = GradingResult(
+                    assertion_results=carried_results,
+                    summary=summarize_assertion_results(carried_results),
+                )
+
+        if diff_baseline:
+
+            def _status_of(entry: dict) -> str:
+                if entry.get("skipped"):
+                    return "skipped"
+                return "passed" if entry.get("passed") else "failed"
+
+            def _result_status(result: AssertionResult) -> str:
+                if result.skipped:
+                    return "skipped"
+                return "passed" if result.passed else "failed"
+
+            original_by_key = {
+                (str(r.get("method")), str(r.get("text"))): _status_of(r)
+                for r in diff_baseline.get("assertion_results", [])
+            }
+            for result in grading.assertion_results:
+                key = (result.method, result.text)
+                if key in original_by_key and original_by_key[key] != _result_status(result):
+                    messages.append(
+                        f"    [yellow]changed: {markup_escape(result.text)!r} "
+                        f"{original_by_key[key]} -> {_result_status(result)} "
+                        f"({result.evidence_source})[/yellow]"
+                    )
+
+        write_json_atomic(grading_path, grading.model_dump())
+
+        messages.append(
+            f"  {eval_dir.name}/{agent_dir.name}/{config_dir.relative_to(agent_dir)}: "
+            f"{grading.summary.passed}/{grading.summary.total} passed"
+        )
+        return run_backend, messages
+
+    effective_concurrency = grader_concurrency if isinstance(grader_concurrency, int) else 4
+    workers = max(1, min(effective_concurrency, len(work_items))) if work_items else 1
+    if workers <= 1:
+        outcomes = [_grade_one(item) for item in work_items]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_grade_one, item) for item in work_items]
+            outcomes = [fut.result() for fut in futures]
+
+    for run_backend, messages in outcomes:
+        if run_backend is not None:
+            last_run_backend = run_backend
+        for msg in messages:
+            console.print(msg)
+        updated += 1
 
     if recompute_benchmark:
         results = _collect_results(workspace)

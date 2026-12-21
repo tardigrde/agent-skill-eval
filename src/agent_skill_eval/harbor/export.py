@@ -160,6 +160,8 @@ def export_suite(
     side_effect_levels: list[str] | None = None,
     force: bool = False,
     allow_external_skill_links: bool = False,
+    prebuilt_env_image: str | None = None,
+    prebuilt_verifier_image: str | None = None,
 ) -> HarborExportManifest:
     """Write one Harbor task per eval case and return the export manifest."""
     evals_path = evals_path.resolve()
@@ -245,15 +247,22 @@ def export_suite(
             _write(
                 task_dir / "environment" / "Dockerfile",
                 render_environment_dockerfile(
-                    base_image=base_image,
+                    base_image=prebuilt_env_image or base_image,
                     workdir=workdir,
                     has_fixtures=has_fixtures,
                     has_uncommitted=has_uncommitted,
                     stage_files=case.stage_files,
+                    prebuilt_base=bool(prebuilt_env_image),
                 ),
             )
             tests_dir = task_dir / "tests"
-            _write(tests_dir / "Dockerfile", render_tests_dockerfile(workdir=workdir))
+            _write(
+                tests_dir / "Dockerfile",
+                render_tests_dockerfile(
+                    workdir=workdir,
+                    prebuilt_verifier_image=prebuilt_verifier_image,
+                ),
+            )
             _write(tests_dir / "test.sh", render_test_sh(), executable=True)
             _write(
                 tests_dir / "verifier.py",

@@ -67,6 +67,8 @@ class RunRequest:
     harbor_bin: str | None = None
     jobs_dir: Path | None = None
     agent_api_key_name: str | None = None
+    grader_concurrency: int = 4
+    use_image_cache: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -45,7 +45,6 @@ from agent_skill_eval.reports import (
     _load_run_all_manifest_file,
     _write_run_all_junit,
 )
-from agent_skill_eval.runner import EvalRunner
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.summary import build_summary_from_artifacts, load_summary
 from agent_skill_eval.validation import EvalSuiteValidationError, load_and_validate_suite
@@ -81,6 +80,11 @@ def run(
     ),
     harbor_bin: Optional[str] = typer.Option(
         None, "--harbor-bin", help="Harbor CLI executable (default: find 'harbor' on PATH)"
+    ),
+    grader_concurrency: int = typer.Option(
+        4,
+        "--grader-concurrency",
+        help="Max concurrent LLM grading threads during Harbor import",
     ),
     write_baseline: Optional[Path] = typer.Option(
         None, "--write-baseline", help="Write a baseline JSON for a later --compare"
@@ -362,6 +366,7 @@ def run(
         harbor_bin=harbor_bin,
         jobs_dir=harbor_jobs_dir,
         agent_api_key_name=harbor_api_key_name,
+        grader_concurrency=max(1, grader_concurrency),
     )
 
     if backend == "harbor" and (no_regrade_snapshot or keep_workspace):
@@ -479,10 +484,40 @@ def run_all(
     ),
     iteration: int = typer.Option(1, "--iteration", "-i", help="Iteration number"),
     concurrency: int = typer.Option(1, "--concurrency", "-c", help="Number of parallel eval runs within each suite"),
+    grader_concurrency: int = typer.Option(
+        4,
+        "--grader-concurrency",
+        help="Max concurrent LLM grading threads per suite (Harbor backend)",
+    ),
     suite_concurrency: int = typer.Option(
         1,
         "--suite-concurrency",
         help="Number of discovered skill suites to run concurrently",
+    ),
+    backend: str = typer.Option(
+        "native",
+        "--backend",
+        help="Execution backend for each suite: native (host workspaces) or harbor (Docker containers)",
+    ),
+    base_image: str = typer.Option(
+        "python:3.12-slim",
+        "--base-image",
+        help="Base Docker image for Harbor task environments (Harbor backend)",
+    ),
+    workdir: str = typer.Option(
+        "/app",
+        "--workdir",
+        help="Workspace directory inside the Harbor container (Harbor backend)",
+    ),
+    harbor_bin: Optional[str] = typer.Option(
+        None,
+        "--harbor-bin",
+        help="Path to the harbor CLI executable (Harbor backend)",
+    ),
+    jobs_dir: Optional[Path] = typer.Option(
+        None,
+        "--jobs-dir",
+        help="Directory for Harbor job outputs (Harbor backend)",
     ),
     baseline: bool = typer.Option(True, "--baseline/--no-baseline", help="Run without-skill baseline"),
     grader_model: Optional[str] = typer.Option(None, "--grader-model", help="LLM model for rubric grading"),
@@ -647,6 +682,11 @@ def run_all(
     if suite_concurrency < 1:
         console.print("[red]--suite-concurrency must be at least 1[/red]")
         raise typer.Exit(1)
+    try:
+        backend_impl = get_backend(backend)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
     agent_types = _parse_agent_type_options(agents)
     agent_model_map = _parse_agent_models(agent_models, agent_types)
     grader = _grader_settings(
@@ -680,6 +720,32 @@ def run_all(
     if _overlap:
         console.print(f"[yellow]Warning: {_overlap}[/yellow]")
 
+    if not plan_only:
+        probe_req = RunRequest(
+            skill_path=root,
+            evals_path=root / "evals.json",
+            workspace_base=workspace,
+            iteration=iteration,
+            agents=list(agent_types),
+            agent_models=dict(agent_model_map),
+            concurrency=concurrency,
+            with_baseline=baseline,
+            runs=runs,
+            codex_sandbox=codex_sandbox,
+            resume=resume,
+            force=force,
+            base_image=base_image,
+            workdir=workdir,
+            harbor_bin=harbor_bin,
+            jobs_dir=jobs_dir,
+            grader_concurrency=max(1, grader_concurrency),
+        )
+        cap_errors = backend_impl.validate_request(probe_req)
+        if cap_errors:
+            for err in cap_errors:
+                console.print(f"[red]{err}[/red]")
+            raise typer.Exit(1)
+
     suites = _discover_eval_suites(root)
     skills = _discover_skills(root)
     all_pairs = _skill_eval_pairs(root, suites, skills)
@@ -707,6 +773,7 @@ def run_all(
             workspace.mkdir(parents=True, exist_ok=True)
             aggregate = {
                 "schema_version": 1,
+                "backend": backend,
                 "root": str(root),
                 "iteration": iteration,
                 "side_effect_levels": side_effect_levels,
@@ -760,6 +827,7 @@ def run_all(
     workspace.mkdir(parents=True, exist_ok=True)
     aggregate = {
         "schema_version": 1,
+        "backend": backend,
         "root": str(root),
         "iteration": iteration,
         "side_effect_levels": side_effect_levels,
@@ -890,34 +958,35 @@ def run_all(
             console.print(f"[red]Validation failed for {pair['skill']}: {message}[/red]")
             return {**base, "failures": 1, "entry": entry}
 
-        console.print(f"[cyan]Running {pair['skill']} ({pair['evals_path']})[/cyan]")
+        console.print(f"[cyan]Running {pair['skill']} ({pair['evals_path']}) [{backend}][/cyan]")
         try:
-            runner = EvalRunner(
+            req = RunRequest(
                 skill_path=skill_path,
                 evals_path=evals_path,
                 workspace_base=workspace,
-                agents=agent_types,
+                iteration=iteration,
+                agents=list(agent_types),
+                agent_models=dict(agent_model_map),
                 concurrency=concurrency,
                 with_baseline=baseline,
+                runs=runs,
+                side_effect_levels=list(side_effect_levels),
                 grader_model=grader["model"],
                 grader_base_url=grader["base_url"],
                 grader_api=grader["api"],
-                codex_sandbox=codex_sandbox,
                 grader_key_file=grader["key_file"],
                 grader_allowed_models=grader["allowed_models"],
                 source_repo=source_repo,
-                agent_models=agent_model_map,
                 harness_base_url=harness_base_url,
                 agent_timeout=agent_timeout,
                 agent_max_retries=agent_retries,
-                runs=runs,
-                side_effect_levels=side_effect_levels,
                 budget=budget,
                 pricing=pricing,
-                pre_run_commands=pre_run_commands,
-                post_grade_commands=post_grade_commands,
-                post_run_commands=post_run_commands,
+                pre_run_commands=list(pre_run_commands),
+                post_grade_commands=list(post_grade_commands),
+                post_run_commands=list(post_run_commands),
                 reasoning_effort=reasoning_effort,
+                codex_sandbox=codex_sandbox,
                 allow_external_skill_links=allow_external_skill_links,
                 allow_insecure_base_url=allow_insecure_base_url,
                 allow_host_exec=allow_host_exec,
@@ -925,8 +994,13 @@ def run_all(
                 keep_workspace=keep_workspace,
                 resume=resume,
                 force=force,
+                base_image=base_image,
+                workdir=workdir,
+                harbor_bin=harbor_bin,
+                jobs_dir=jobs_dir,
+                grader_concurrency=max(1, grader_concurrency),
             )
-            result_dir = runner.run(iteration)
+            result_dir = backend_impl.run(req).iteration_dir
         except Exception as e:
             entry = {
                 "status": "failed",

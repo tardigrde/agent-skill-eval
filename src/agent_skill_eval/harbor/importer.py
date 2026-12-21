@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -312,6 +313,266 @@ def _skill_names(manifest: HarborExportManifest, case: dict[str, Any]) -> list[s
     return sorted(name for name in names if name)
 
 
+def _import_single_trial(
+    *,
+    job_dir: Path,
+    trial_dir: Path,
+    result: dict[str, Any],
+    agent_config: dict[str, Any],
+    agent_info: dict[str, Any],
+    with_skill: bool,
+    agent: str,
+    task_dir_name: str,
+    case_id: str,
+    run_index: int,
+    manifest: HarborExportManifest,
+    iteration_dir: Path,
+    iteration: int,
+    runs: int,
+    llm_grader: Any,
+    run_id: Optional[str],
+    post_grade_commands: Optional[list[str]],
+    hook_env: Optional[dict[str, str]],
+    budget: Optional[BudgetConfig],
+    pricing: Optional[dict[str, dict]],
+    remote: Optional[tuple[GitStateSnapshot, GitStateSnapshot]],
+    trigger_by_case: dict[str, bool],
+) -> tuple[str, dict[str, Any]]:
+    trajectory = load_trajectory(trial_dir)
+    if trajectory:
+        traj_agent = str((trajectory.get("agent") or {}).get("name") or "")
+        if traj_agent and agent_info.get("name") and traj_agent != str(agent_info.get("name")):
+            trajectory = None
+    timing = _timing(result, trajectory)
+    model = str(agent_config.get("model_name") or (agent_info.get("model_info") or {}).get("name") or "")
+    _apply_pricing(timing, model, pricing)
+    budget_violations = budget.violations(timing) if budget else []
+    if budget_violations and budget:
+        timing.budget_exceeded = True
+        timing.budget_reason = "; ".join(budget_violations)
+    error = _sanity_error(result)
+    run_key = f"{case_id}-{agent}-{'with' if with_skill else 'without'}-r{run_index}"
+    identity = {
+        "eval_id": case_id,
+        "agent": agent,
+        "with_skill": with_skill,
+        "run_index": run_index,
+        "should_trigger": trigger_by_case.get(case_id, True),
+    }
+    if error:
+        return run_key, {**identity, "error": error}
+
+    details = _json(trial_dir / "verifier" / "reward-details.json")
+    if not details:
+        return run_key, {**identity, "error": "Verifier result is missing (reward-details.json)"}
+    case = details.get("case") or {}
+    if not case:
+        fallback = Path(manifest.out_dir) / "tasks" / task_dir_name / "tests" / "case.json"
+        case = _json(fallback)
+    if not case:
+        return run_key, {**identity, "error": "Verifier did not record the case definition"}
+    identity["should_trigger"] = bool(case.get("should_trigger", True))
+    identity["eval_id"] = case.get("case_id", case_id)
+    if details.get("case_id") and str(details["case_id"]) != str(case.get("case_id")):
+        return run_key, {**identity, "error": "Verifier case_id does not match the exported case"}
+    workdir = str(case.get("workdir") or manifest.workdir)
+    workspace = _artifact_workspace(trial_dir, workdir)
+    secret_values = credential_values()
+    raw_output = raw_agent_text(trial_dir)
+    agent_output, _ = redact_text(raw_output, secret_values)
+
+    config_name = safe_eval_dir(case_id)
+    config_dir = iteration_dir / config_name / agent / ("with_skill" if with_skill else "without_skill")
+    if runs > 1:
+        config_dir = config_dir / f"run-{run_index}"
+    output_dir = config_dir / "outputs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Write timing before grading: tests_pass reads timing.json for the
+    # exit code. Also save the redacted transcript and canonical judge
+    # context so `grade` can re-judge with exact parity.
+    write_json_atomic(config_dir / "timing.json", timing.model_dump())
+    write_text_atomic(output_dir / "output.txt", agent_output)
+    write_text_atomic(
+        output_dir / "stdout.log",
+        "".join(
+            json.dumps({"type": "command_execution", "command": redact_text(command, secret_values)[0]}) + "\n"
+            for command in executed_commands(trajectory)
+        ),
+    )
+    judge_context = build_judge_context(
+        workspace=workspace,
+        output_dir=output_dir,
+        agent_output=agent_output,
+        secret_values=secret_values,
+    )
+    write_json_atomic(output_dir / "judge_context.json", judge_context)
+
+    by_index: dict[int, AssertionResult] = {}
+    case_assertions = case.get("assertions") or []
+    for entry in details.get("assertions") or []:
+        try:
+            index = int(entry.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if entry.get("deferred"):
+            continue
+        aid = entry.get("assertion_id")
+        if not aid:
+            if 0 <= index < len(case_assertions):
+                aid = resolve_assertion_id(case_assertions[index], index)
+            elif str(entry.get("method") or "") == "side-effect-contract":
+                aid = "synthetic:side-effect-contract:local"
+            else:
+                aid = f"a{index}"
+        by_index[index] = AssertionResult(
+            assertion_id=str(aid),
+            text=str(entry.get("text") or ""),
+            passed=bool(entry.get("passed")),
+            evidence=str(entry.get("evidence") or ""),
+            method=str(entry.get("method") or "deterministic"),
+            skipped=bool(entry.get("skipped")),
+        )
+    remote_changes = None
+    if remote is not None:
+        remote_changes = attribute_remote_changes(
+            remote[0],
+            remote[1],
+            "\n".join(executed_commands(trajectory)) + "\n" + raw_output,
+        )
+    by_index.update(
+        _deferred_results(
+            case,
+            workspace=workspace,
+            agent_output=agent_output,
+            output_dir=output_dir,
+            llm_grader=llm_grader,
+            trajectory=trajectory,
+            remote_changes=remote_changes,
+            remote_enabled=remote is not None,
+            judge_context=judge_context,
+        )
+    )
+
+    missing = sorted(set(range(len(case_assertions))) - set(by_index))
+    if missing:
+        return run_key, {**identity, "error": f"Verifier did not report assertion(s): {missing}"}
+
+    ordered = [by_index[index] for index in sorted(by_index)]
+    contract = case.get("side_effect_contract")
+    if contract and remote_changes is not None:
+        contract_result = check_contract(contract, remote_changes)
+        if contract_result is not None:
+            ordered.append(contract_result)
+    elif contract and remote is None:
+        if not contract.get("allow_new_remote_branches", True) or not contract.get("allow_new_review_requests", True):
+            ordered.append(
+                missing_remote_result(
+                    "The run stayed inside its remote side-effect contract",
+                    assertion_id="synthetic:side-effect-contract:remote",
+                )
+            )
+    grading = GradingResult(
+        assertion_results=ordered,
+        summary=summarize_assertion_results(ordered),
+    )
+
+    triggered, trigger_evidence = (None, "Skill is not installed in this arm")
+    if with_skill:
+        triggered, trigger_evidence = detect_trigger(
+            trajectory,
+            skill_names=_skill_names(manifest, case),
+        )
+
+    out_of_workspace = out_of_workspace_access(
+        trajectory,
+        workdir=workdir,
+        extra_allowed_prefixes=("/logs/agent/", "/runtime/skills/", "/root/.harbor/", "/root/.nvm/"),
+    )
+    tags = list(case.get("tags") or ["correctness"])
+    raw_level = str(case.get("side_effect_level") or "local-only")
+    side_effect_level: SideEffectLevel = (
+        raw_level if raw_level in ("static", "local-only", "live-safe", "live-external") else "local-only"  # type: ignore[assignment]
+    )
+    meta = RunMeta(
+        eval_id=case.get("case_id", case_id),
+        agent=agent,
+        with_skill=with_skill,
+        iteration=iteration,
+        skill_name=manifest.skill_name,
+        skill_hash=manifest.skill_hash,
+        side_effect_level=side_effect_level,
+        source_repo=None,
+        run_id=run_id or job_dir.name,
+        run_index=run_index,
+        workspace_path=str(workspace) if workspace.exists() else None,
+        model=model or None,
+        reasoning_effort=(agent_config.get("kwargs") or {}).get("reasoning_effort"),
+        base_url=agent_config.get("base_url"),
+        harness_version=f"harbor {harbor_version() or manifest.harbor_version or 'unknown'}",
+        agent_cli_version=agent_info.get("version"),
+        skill_invoked=triggered,
+        skill_invocation_evidence=trigger_evidence,
+        tags=tags,
+        backend="harbor",
+        model_source=("explicit" if model else "unknown"),
+        started_at=result.get("started_at") if isinstance(result.get("started_at"), str) else None,
+    )
+
+    write_json_atomic(config_dir / "run_meta.json", meta.model_dump())
+    grading_path = config_dir / "grading.json"
+    write_json_atomic(grading_path, grading.model_dump())
+
+    if post_grade_commands:
+        env = dict(hook_env or {})
+        env.update(
+            {
+                "ASE_EVAL_ID": str(case.get("case_id", case_id)),
+                "ASE_AGENT": agent,
+                "ASE_WITH_SKILL": "1" if with_skill else "0",
+                "ASE_RUN_INDEX": str(run_index),
+                "ASE_WORKSPACE_PATH": str(workspace),
+                "ASE_OUTPUT_DIR": str(output_dir),
+                "ASE_TIMING_PATH": str(config_dir / "timing.json"),
+                "ASE_RUN_META_PATH": str(config_dir / "run_meta.json"),
+                "ASE_GRADING_PATH": str(grading_path),
+            }
+        )
+        grading, hook_records = apply_post_grade_hooks(post_grade_commands, env, grading)
+        write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
+
+    grading = _budget_verdict(grading, budget_violations, budget)
+    write_json_atomic(grading_path, grading.model_dump())
+    # Timing is rewritten: pricing and the budget flag were set above.
+    write_json_atomic(config_dir / "timing.json", timing.model_dump())
+    write_json_atomic(
+        output_dir / "harbor_trial.json",
+        {
+            "job_dir": str(job_dir),
+            "trial_dir": str(trial_dir),
+            "task_dir_name": task_dir_name,
+            "out_of_workspace": out_of_workspace,
+        },
+    )
+
+    return run_key, {
+        "eval_id": case.get("case_id", case_id),
+        "agent": agent,
+        "with_skill": with_skill,
+        "run_index": run_index,
+        "side_effect_level": str(case.get("side_effect_level") or "local-only"),
+        "timing": timing.model_dump(),
+        "grading": grading.model_dump(),
+        "agent_output": agent_output[:2000],
+        "skill_invoked": triggered,
+        "skill_invocation_evidence": trigger_evidence,
+        "should_trigger": bool(case.get("should_trigger", True)),
+        "force_skill_invocation": bool(case.get("force_skill_invocation")),
+        "tags": tags,
+        "out_of_workspace": out_of_workspace,
+        "remote_changes": remote_changes,
+    }
+
+
 def import_job(
     job_dir: Path,
     *,
@@ -326,6 +587,7 @@ def import_job(
     budget: Optional[BudgetConfig] = None,
     pricing: Optional[dict[str, dict]] = None,
     remote: Optional[tuple[GitStateSnapshot, GitStateSnapshot]] = None,
+    grader_concurrency: int = 4,
 ) -> dict[str, dict[str, Any]]:
     """Import one Harbor job and write the native per-run artifacts."""
     results: dict[str, dict[str, Any]] = {}
@@ -338,6 +600,9 @@ def import_job(
         key=lambda path: (str(_json(path / "result.json").get("started_at") or ""), path.name),
     )
 
+    # Assign run_index deterministically on the main thread before fanning out
+    # deferred LLM grading across worker threads.
+    trial_specs: list[dict[str, Any]] = []
     for trial_dir in trial_dirs:
         result = _json(trial_dir / "result.json")
         config = result.get("config") or _json(trial_dir / "config.json")
@@ -352,247 +617,42 @@ def import_job(
         case_id = manifest.tasks.get(task_dir_name, task_dir_name.split("__")[0])
         key = (case_id, agent, with_skill)
         counters[key] = counters.get(key, 0) + 1
-        run_index = counters[key]
-
-        trajectory = load_trajectory(trial_dir)
-        if trajectory:
-            traj_agent = str((trajectory.get("agent") or {}).get("name") or "")
-            if traj_agent and agent_info.get("name") and traj_agent != str(agent_info.get("name")):
-                trajectory = None
-        timing = _timing(result, trajectory)
-        model = str(agent_config.get("model_name") or (agent_info.get("model_info") or {}).get("name") or "")
-        _apply_pricing(timing, model, pricing)
-        budget_violations = budget.violations(timing) if budget else []
-        if budget_violations and budget:
-            timing.budget_exceeded = True
-            timing.budget_reason = "; ".join(budget_violations)
-        error = _sanity_error(result)
-        run_key = f"{case_id}-{agent}-{'with' if with_skill else 'without'}-r{run_index}"
-        identity = {
-            "eval_id": case_id,
-            "agent": agent,
-            "with_skill": with_skill,
-            "run_index": run_index,
-            "should_trigger": trigger_by_case.get(case_id, True),
-        }
-        if error:
-            results[run_key] = {**identity, "error": error}
-            continue
-
-        details = _json(trial_dir / "verifier" / "reward-details.json")
-        if not details:
-            results[run_key] = {**identity, "error": "Verifier result is missing (reward-details.json)"}
-            continue
-        case = details.get("case") or {}
-        if not case:
-            fallback = Path(manifest.out_dir) / "tasks" / task_dir_name / "tests" / "case.json"
-            case = _json(fallback)
-        if not case:
-            results[run_key] = {**identity, "error": "Verifier did not record the case definition"}
-            continue
-        identity["should_trigger"] = bool(case.get("should_trigger", True))
-        identity["eval_id"] = case.get("case_id", case_id)
-        if details.get("case_id") and str(details["case_id"]) != str(case.get("case_id")):
-            results[run_key] = {**identity, "error": "Verifier case_id does not match the exported case"}
-            continue
-        workdir = str(case.get("workdir") or manifest.workdir)
-        workspace = _artifact_workspace(trial_dir, workdir)
-        secret_values = credential_values()
-        raw_output = raw_agent_text(trial_dir)
-        agent_output, _ = redact_text(raw_output, secret_values)
-
-        config_name = safe_eval_dir(case_id)
-        config_dir = iteration_dir / config_name / agent / ("with_skill" if with_skill else "without_skill")
-        if runs > 1:
-            config_dir = config_dir / f"run-{run_index}"
-        output_dir = config_dir / "outputs"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        # Write timing before grading: tests_pass reads timing.json for the
-        # exit code. Also save the redacted transcript and canonical judge
-        # context so `grade` can re-judge with exact parity.
-        write_json_atomic(config_dir / "timing.json", timing.model_dump())
-        write_text_atomic(output_dir / "output.txt", agent_output)
-        write_text_atomic(
-            output_dir / "stdout.log",
-            "".join(
-                json.dumps({"type": "command_execution", "command": redact_text(command, secret_values)[0]}) + "\n"
-                for command in executed_commands(trajectory)
-            ),
-        )
-        judge_context = build_judge_context(
-            workspace=workspace,
-            output_dir=output_dir,
-            agent_output=agent_output,
-            secret_values=secret_values,
-        )
-        write_json_atomic(output_dir / "judge_context.json", judge_context)
-
-        by_index: dict[int, AssertionResult] = {}
-        case_assertions = case.get("assertions") or []
-        for entry in details.get("assertions") or []:
-            try:
-                index = int(entry.get("index"))
-            except (TypeError, ValueError):
-                continue
-            if entry.get("deferred"):
-                continue
-            aid = entry.get("assertion_id")
-            if not aid:
-                if 0 <= index < len(case_assertions):
-                    aid = resolve_assertion_id(case_assertions[index], index)
-                elif str(entry.get("method") or "") == "side-effect-contract":
-                    aid = "synthetic:side-effect-contract:local"
-                else:
-                    aid = f"a{index}"
-            by_index[index] = AssertionResult(
-                assertion_id=str(aid),
-                text=str(entry.get("text") or ""),
-                passed=bool(entry.get("passed")),
-                evidence=str(entry.get("evidence") or ""),
-                method=str(entry.get("method") or "deterministic"),
-                skipped=bool(entry.get("skipped")),
-            )
-        remote_changes = None
-        if remote is not None:
-            remote_changes = attribute_remote_changes(
-                remote[0],
-                remote[1],
-                "\n".join(executed_commands(trajectory)) + "\n" + raw_output,
-            )
-        by_index.update(
-            _deferred_results(
-                case,
-                workspace=workspace,
-                agent_output=agent_output,
-                output_dir=output_dir,
-                llm_grader=llm_grader,
-                trajectory=trajectory,
-                remote_changes=remote_changes,
-                remote_enabled=remote is not None,
-                judge_context=judge_context,
-            )
-        )
-
-        missing = sorted(set(range(len(case_assertions))) - set(by_index))
-        if missing:
-            results[run_key] = {**identity, "error": f"Verifier did not report assertion(s): {missing}"}
-            continue
-
-        ordered = [by_index[index] for index in sorted(by_index)]
-        contract = case.get("side_effect_contract")
-        if contract and remote_changes is not None:
-            contract_result = check_contract(contract, remote_changes)
-            if contract_result is not None:
-                ordered.append(contract_result)
-        elif contract and remote is None:
-            if not contract.get("allow_new_remote_branches", True) or not contract.get(
-                "allow_new_review_requests", True
-            ):
-                ordered.append(
-                    missing_remote_result(
-                        "The run stayed inside its remote side-effect contract",
-                        assertion_id="synthetic:side-effect-contract:remote",
-                    )
-                )
-        grading = GradingResult(
-            assertion_results=ordered,
-            summary=summarize_assertion_results(ordered),
-        )
-
-        triggered, trigger_evidence = (None, "Skill is not installed in this arm")
-        if with_skill:
-            triggered, trigger_evidence = detect_trigger(
-                trajectory,
-                skill_names=_skill_names(manifest, case),
-            )
-
-        out_of_workspace = out_of_workspace_access(
-            trajectory,
-            workdir=workdir,
-            extra_allowed_prefixes=("/logs/agent/", "/runtime/skills/", "/root/.harbor/", "/root/.nvm/"),
-        )
-        tags = list(case.get("tags") or ["correctness"])
-        raw_level = str(case.get("side_effect_level") or "local-only")
-        side_effect_level: SideEffectLevel = (
-            raw_level if raw_level in ("static", "local-only", "live-safe", "live-external") else "local-only"  # type: ignore[assignment]
-        )
-        meta = RunMeta(
-            eval_id=case.get("case_id", case_id),
-            agent=agent,
-            with_skill=with_skill,
-            iteration=iteration,
-            skill_name=manifest.skill_name,
-            skill_hash=manifest.skill_hash,
-            side_effect_level=side_effect_level,
-            source_repo=None,
-            run_id=run_id or job_dir.name,
-            run_index=run_index,
-            workspace_path=str(workspace) if workspace.exists() else None,
-            model=model or None,
-            reasoning_effort=(agent_config.get("kwargs") or {}).get("reasoning_effort"),
-            base_url=agent_config.get("base_url"),
-            harness_version=f"harbor {harbor_version() or manifest.harbor_version or 'unknown'}",
-            agent_cli_version=agent_info.get("version"),
-            skill_invoked=triggered,
-            skill_invocation_evidence=trigger_evidence,
-            tags=tags,
-            backend="harbor",
-            model_source=("explicit" if model else "unknown"),
-            started_at=result.get("started_at") if isinstance(result.get("started_at"), str) else None,
-        )
-
-        write_json_atomic(config_dir / "run_meta.json", meta.model_dump())
-        grading_path = config_dir / "grading.json"
-        write_json_atomic(grading_path, grading.model_dump())
-
-        if post_grade_commands:
-            env = dict(hook_env or {})
-            env.update(
-                {
-                    "ASE_EVAL_ID": str(case.get("case_id", case_id)),
-                    "ASE_AGENT": agent,
-                    "ASE_WITH_SKILL": "1" if with_skill else "0",
-                    "ASE_RUN_INDEX": str(run_index),
-                    "ASE_WORKSPACE_PATH": str(workspace),
-                    "ASE_OUTPUT_DIR": str(output_dir),
-                    "ASE_TIMING_PATH": str(config_dir / "timing.json"),
-                    "ASE_RUN_META_PATH": str(config_dir / "run_meta.json"),
-                    "ASE_GRADING_PATH": str(grading_path),
-                }
-            )
-            grading, hook_records = apply_post_grade_hooks(post_grade_commands, env, grading)
-            write_json_atomic(output_dir / "post_grade_hooks.json", hook_records)
-
-        grading = _budget_verdict(grading, budget_violations, budget)
-        write_json_atomic(grading_path, grading.model_dump())
-        # Timing is rewritten: pricing and the budget flag were set above.
-        write_json_atomic(config_dir / "timing.json", timing.model_dump())
-        write_json_atomic(
-            output_dir / "harbor_trial.json",
+        trial_specs.append(
             {
-                "job_dir": str(job_dir),
-                "trial_dir": str(trial_dir),
+                "job_dir": job_dir,
+                "trial_dir": trial_dir,
+                "result": result,
+                "agent_config": agent_config,
+                "agent_info": agent_info,
+                "with_skill": with_skill,
+                "agent": agent,
                 "task_dir_name": task_dir_name,
-                "out_of_workspace": out_of_workspace,
-            },
+                "case_id": case_id,
+                "run_index": counters[key],
+                "manifest": manifest,
+                "iteration_dir": iteration_dir,
+                "iteration": iteration,
+                "runs": runs,
+                "llm_grader": llm_grader,
+                "run_id": run_id,
+                "post_grade_commands": post_grade_commands,
+                "hook_env": hook_env,
+                "budget": budget,
+                "pricing": pricing,
+                "remote": remote,
+                "trigger_by_case": trigger_by_case,
+            }
         )
 
-        results[run_key] = {
-            "eval_id": case.get("case_id", case_id),
-            "agent": agent,
-            "with_skill": with_skill,
-            "run_index": run_index,
-            "side_effect_level": str(case.get("side_effect_level") or "local-only"),
-            "timing": timing.model_dump(),
-            "grading": grading.model_dump(),
-            "agent_output": agent_output[:2000],
-            "skill_invoked": triggered,
-            "skill_invocation_evidence": trigger_evidence,
-            "should_trigger": bool(case.get("should_trigger", True)),
-            "force_skill_invocation": bool(case.get("force_skill_invocation")),
-            "tags": tags,
-            "out_of_workspace": out_of_workspace,
-            "remote_changes": remote_changes,
-        }
-
+    workers = max(1, min(int(grader_concurrency), len(trial_specs))) if trial_specs else 1
+    if workers <= 1:
+        for spec in trial_specs:
+            run_key, payload = _import_single_trial(**spec)
+            results[run_key] = payload
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_import_single_trial, **spec) for spec in trial_specs]
+            for fut in futures:
+                run_key, payload = fut.result()
+                results[run_key] = payload
     return results

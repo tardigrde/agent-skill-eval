@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import shutil
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -22,6 +24,8 @@ class WorkspaceManager:
         self.base_dir = base_dir or Path(tempfile.gettempdir())
         self.source_repo = source_repo
         self.workspaces: list[Path] = []
+        self._mirror_lock = threading.Lock()
+        self._mirror_path: Path | None = None
 
     def create_workspace(self, name: str, fixture_files: dict[str, Path] | None = None) -> Path:
         # Unique suffix per call: parallel suites (and parallel processes
@@ -231,6 +235,45 @@ class WorkspaceManager:
         )
         return True
 
+    def _ensure_mirror(self) -> Path:
+        """Clone or refresh a local bare mirror once per WorkspaceManager instance."""
+        assert self.source_repo is not None
+        with self._mirror_lock:
+            if self._mirror_path is not None and self._mirror_path.is_dir():
+                return self._mirror_path
+            cache_root = self.base_dir / ".ase-mirror-cache"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(self.source_repo.encode("utf-8")).hexdigest()[:16]
+            mirror = cache_root / f"{digest}.git"
+            safe_opts = [
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.ext.allow=never",
+            ]
+            if (mirror / "HEAD").is_file():
+                fetch = run_cmd(
+                    ["git", *safe_opts, "-C", str(mirror), "fetch", "--prune", "origin"],
+                    timeout=DEFAULT_GIT_NETWORK_TIMEOUT,
+                    capture_output=True,
+                    text=False,
+                    check=False,
+                )
+                if fetch.returncode != 0:
+                    shutil.rmtree(mirror, ignore_errors=True)
+            if not (mirror / "HEAD").is_file():
+                run_cmd(
+                    ["git", *safe_opts, "clone", "--mirror", self.source_repo, str(mirror)],
+                    timeout=DEFAULT_GIT_NETWORK_TIMEOUT,
+                    capture_output=True,
+                    text=False,
+                    check=True,
+                )
+            self._mirror_path = mirror
+            return mirror
+
     def _clone_repo(self, workspace: Path) -> None:
         if self.source_repo and self.source_repo.strip().startswith("-"):
             raise ValueError("Refusing a source repo that starts with '-' (would parse as a git option).")
@@ -239,6 +282,7 @@ class WorkspaceManager:
         # Keep global config (credential helpers, rewrites) for clone/push,
         # but disable repo-executable config and ext transports per-command.
         assert self.source_repo is not None
+        mirror = self._ensure_mirror()
         run_cmd(
             [
                 "git",
@@ -249,10 +293,21 @@ class WorkspaceManager:
                 "-c",
                 "protocol.ext.allow=never",
                 "clone",
-                self.source_repo,
+                "--no-hardlinks",
+                str(mirror),
                 str(workspace),
             ],
             timeout=DEFAULT_GIT_NETWORK_TIMEOUT,
+            capture_output=True,
+            text=False,
+            check=True,
+        )
+        # Immediately restore origin to the real upstream source_repo so any
+        # pushes performed by the agent target the real repository, not the cache.
+        run_cmd(
+            ["git", "remote", "set-url", "origin", self.source_repo],
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
             text=False,
             check=True,
