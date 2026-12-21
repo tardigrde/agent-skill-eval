@@ -15,7 +15,8 @@ from agent_skill_eval.cli import (
     _validate_codex_sandbox,
     app,
 )
-from agent_skill_eval.graders import DEFAULT_GRADER_MODEL, JUDGE_MAX_OUTPUT_TOKENS, OPENWEBUI_GRADER_MODEL, LLMGrader
+from agent_skill_eval.config import ProfileConfig
+from agent_skill_eval.graders import DEFAULT_GRADER_MODEL, JUDGE_MAX_OUTPUT_TOKENS, LLMGrader
 
 
 class TestLLMGraderClient:
@@ -76,12 +77,12 @@ class TestLLMGraderClient:
 
     def test_allowed_models_rejects_unlisted_model(self):
         with pytest.raises(ValueError, match="not allowed"):
-            LLMGrader(model="other/model", allowed_models=(OPENWEBUI_GRADER_MODEL,))
+            LLMGrader(model="other/model", allowed_models=("allowed-model-a",))
 
-    def test_allowed_models_accepts_openwebui_model(self):
-        grader = LLMGrader(model=OPENWEBUI_GRADER_MODEL, allowed_models=(OPENWEBUI_GRADER_MODEL,))
+    def test_allowed_models_accepts_listed_model(self):
+        grader = LLMGrader(model="allowed-model-a", allowed_models=("allowed-model-a",))
 
-        assert grader.model == OPENWEBUI_GRADER_MODEL
+        assert grader.model == "allowed-model-a"
 
     def test_custom_base_url(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_KEY", "key")
@@ -797,7 +798,6 @@ class TestGraderSettings:
             "grader_model": DEFAULT_GRADER_MODEL,
             "grader_base_url": None,
             "grader_key_file": None,
-            "grader_openwebui": False,
         }
         kwargs.update(overrides)
         return _grader_settings(**kwargs)
@@ -851,19 +851,32 @@ class TestGraderSettings:
 
         assert settings["model"] == ""
 
-    def test_openwebui_with_responses_rejected(self):
-        with pytest.raises(typer.Exit) as excinfo:
-            self._settings(grader_openwebui=True, grader_api="responses")
-        assert excinfo.value.exit_code == 1
-
-    def test_openwebui_ignores_ambient_responses_env(self, monkeypatch):
+    def test_profile_pins_chat_completions_over_ambient_responses_env(self, monkeypatch):
         monkeypatch.setenv("RESPONSES_API_BASE_URL", "https://api.meta.ai/v1/responses")
         monkeypatch.setenv("RESPONSES_API_MODEL", "muse-ember-1.1")
+        profile = ProfileConfig(
+            name="local-chat",
+            grader_model="my-local-model",
+            grader_base_url="http://localhost:8080/api",
+            grader_api="chat-completions",
+            grader_allowed_models=["my-local-model"],
+        )
 
-        settings = self._settings(grader_openwebui=True)
+        settings = self._settings(grader_model=None, profile=profile)
 
         assert settings["api"] == "chat-completions"
-        assert settings["model"] == OPENWEBUI_GRADER_MODEL
+        assert settings["model"] == "my-local-model"
+        assert settings["base_url"] == "http://localhost:8080/api"
+
+    def test_profile_rejects_disallowed_model(self):
+        profile = ProfileConfig(
+            name="restricted",
+            grader_model="allowed-judge",
+            grader_allowed_models=["allowed-judge"],
+        )
+        with pytest.raises(typer.Exit) as excinfo:
+            self._settings(grader_model="other/model", profile=profile)
+        assert excinfo.value.exit_code == 1
 
     def test_invalid_api_rejected(self):
         with pytest.raises(typer.Exit) as excinfo:

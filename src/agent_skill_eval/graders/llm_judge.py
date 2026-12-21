@@ -34,15 +34,13 @@ from agent_skill_eval.graders.registry import (
     console,
 )
 from agent_skill_eval.models import ARTIFACT_SCHEMA_VERSION, AssertionResult, GitStateSnapshot
+from agent_skill_eval.redaction import register_runtime_secret
 
 DEFAULT_GRADER_MODEL = "deepseek/deepseek-v4.1-flash"
 GRADER_API_CHAT_COMPLETIONS = "chat-completions"
 GRADER_API_RESPONSES = "responses"
 GRADER_APIS = (GRADER_API_CHAT_COMPLETIONS, GRADER_API_RESPONSES)
 _RESPONSES_ENV_API_KEYS = ("RESPONSES_API_API_KEY", "AGENTIC_CHAT_API_KEY")
-OPENWEBUI_GRADER_BASE_URL = "http://localhost:8080/api"
-OPENWEBUI_GRADER_MODEL = "gemini-3.1-flash-lite"
-OPENWEBUI_GRADER_MODELS = (OPENWEBUI_GRADER_MODEL,)
 
 
 def _get_openai_cls() -> Any:
@@ -266,6 +264,8 @@ class LLMGrader:
         allow_insecure_base_url: bool = False,
         timeout: float | None = None,
         max_retries: int = DEFAULT_GRADER_MAX_RETRIES,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
     ):
         normalized_base, resolved_api = resolve_grader_api(api, base_url)
         validate_base_url(normalized_base, allow_insecure=allow_insecure_base_url, what="grader base URL")
@@ -277,6 +277,10 @@ class LLMGrader:
             model = os.environ.get("RESPONSES_API_MODEL") or os.environ.get("AGENTIC_CHAT_MODEL") or model
         self.model = model
         self.api_key_file = Path(api_key_file) if api_key_file else None
+        self._api_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
+        if self._api_key:
+            register_runtime_secret(self._api_key)
+        self.api_key_env = api_key_env.strip() if isinstance(api_key_env, str) and api_key_env.strip() else None
         self.allowed_models = tuple(allowed_models) if allowed_models else None
         self.timeout = _resolve_grader_timeout(timeout)
         self.max_retries = max(0, int(max_retries))
@@ -288,19 +292,30 @@ class LLMGrader:
 
     @staticmethod
     def has_credentials(
-        api_key_file: Path | str | None = None, api: str | None = None, base_url: str | None = None
+        api_key_file: Path | str | None = None,
+        api: str | None = None,
+        base_url: str | None = None,
+        *,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
     ) -> bool:
         """True if an API key for the grader is available for the given API shape and base URL."""
         _validate_grader_api(api)
+        if isinstance(api_key, str) and api_key.strip():
+            return True
         if api_key_file:
             try:
                 return bool(Path(api_key_file).read_text(encoding="utf-8").strip())
             except OSError:
                 return False
+        if api_key_env and os.environ.get(api_key_env):
+            return True
         effective_base = _effective_grader_base_url(base_url, api)
         return any(os.environ.get(name) for name in _grader_api_key_env_names(api, effective_base))
 
     def _resolve_api_key(self) -> str:
+        if self._api_key:
+            return self._api_key
         if self.api_key_file:
             try:
                 api_key = self.api_key_file.read_text(encoding="utf-8").strip()
@@ -309,6 +324,11 @@ class LLMGrader:
             if not api_key:
                 raise OpenAIError(f"Grader API key file is empty: {self.api_key_file}")
             return api_key
+        if self.api_key_env:
+            env_key = os.environ.get(self.api_key_env)
+            if env_key:
+                return env_key
+            raise OpenAIError(f"{self.api_key_env} not set. Set it via environment variable.")
 
         effective_base = _effective_grader_base_url(self.base_url, self.api)
         env_keys = _grader_api_key_env_names(self.api, effective_base)

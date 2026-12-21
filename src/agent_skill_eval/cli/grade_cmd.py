@@ -15,6 +15,7 @@ from agent_skill_eval.atomic import write_json_atomic
 from agent_skill_eval.cli.app import app, console
 from agent_skill_eval.cli.common import (
     _grader_settings,
+    _resolve_cli_profile,
 )
 from agent_skill_eval.fixtures import build_fixture_file_map
 from agent_skill_eval.graders import (
@@ -67,10 +68,11 @@ def grade(
         "--grader-key-file",
         help="Read the LLM grader API key from this file instead of environment variables",
     ),
-    grader_openwebui: bool = typer.Option(
-        False,
-        "--grader-openwebui",
-        help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        "-P",
+        help="Named profile from ase.toml / ~/.config/agent-skill-eval/config.toml, or built-in 'opencode'",
     ),
     allow_insecure_base_url: bool = typer.Option(
         False,
@@ -150,13 +152,14 @@ def grade(
     suite_meta = meta
     last_run_backend: str | None = None
 
+    resolved_profile = _resolve_cli_profile(profile)
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
-        grader_openwebui=grader_openwebui,
         grader_api=grader_api,
         allow_insecure_base_url=allow_insecure_base_url,
+        profile=resolved_profile,
     )
     try:
         llm_grader = (
@@ -164,6 +167,8 @@ def grade(
                 model=grader["model"],
                 base_url=grader["base_url"],
                 api_key_file=grader["key_file"],
+                api_key=grader["api_key"],
+                api_key_env=grader["api_key_env"],
                 allowed_models=grader["allowed_models"],
                 api=grader["api"],
                 allow_insecure_base_url=grader["allow_insecure_base_url"],

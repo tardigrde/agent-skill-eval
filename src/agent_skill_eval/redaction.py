@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
 
 from agent_skill_eval.atomic import write_text_atomic
@@ -22,11 +23,33 @@ REDACTED = "***REDACTED***"
 MIN_SECRET_LENGTH = 12
 
 _SENSITIVE_NAME_RE = re.compile(r"(_API_KEY|_TOKEN|SECRET|PASSWORD|RESPONSES_API_|AGENTIC_CHAT_)", re.IGNORECASE)
+_RUNTIME_SECRETS_LOCK = threading.Lock()
+_RUNTIME_SECRETS: set[str] = set()
+
+
+def register_runtime_secret(value: str | None, *, min_length: int = MIN_SECRET_LENGTH) -> None:
+    """Register an in-memory secret (e.g. discovered OpenCode API key) for redaction."""
+    if not value:
+        return
+    candidate = value.strip()
+    if len(candidate) >= min_length:
+        with _RUNTIME_SECRETS_LOCK:
+            _RUNTIME_SECRETS.add(candidate)
+
+
+def clear_runtime_secrets() -> None:
+    """Clear registered runtime secrets (primarily for test isolation)."""
+    with _RUNTIME_SECRETS_LOCK:
+        _RUNTIME_SECRETS.clear()
 
 
 def credential_values(extra_key_files: tuple[Path | str, ...] = (), min_length: int = MIN_SECRET_LENGTH) -> list[str]:
-    """Exact credential values worth scrubbing: env values + key-file contents."""
+    """Exact credential values worth scrubbing: env values + runtime secrets + key-file contents."""
     values: set[str] = set()
+    with _RUNTIME_SECRETS_LOCK:
+        for secret in _RUNTIME_SECRETS:
+            if len(secret) >= min_length:
+                values.add(secret)
     for name, value in os.environ.items():
         if _SENSITIVE_NAME_RE.search(name):
             candidate = value.strip()

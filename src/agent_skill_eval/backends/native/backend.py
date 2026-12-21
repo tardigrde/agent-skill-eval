@@ -45,6 +45,8 @@ class NativeBackend:
             grader_model=request.grader_model,
             grader_base_url=request.grader_base_url,
             grader_key_file=request.grader_key_file,
+            grader_api_key=request.grader_api_key,
+            grader_api_key_env=request.grader_api_key_env,
             grader_allowed_models=request.grader_allowed_models,
             grader_api=request.grader_api,
             agent_models=agent_models,

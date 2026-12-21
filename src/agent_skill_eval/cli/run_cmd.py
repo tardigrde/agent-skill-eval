@@ -33,6 +33,7 @@ from agent_skill_eval.cli.common import (
     _parse_agent_models,
     _parse_agent_type_options,
     _print_validation_report,
+    _resolve_cli_profile,
     _validate_codex_sandbox,
 )
 from agent_skill_eval.discovery import _discover_eval_suites, _discover_skills, _skill_eval_pairs
@@ -40,7 +41,7 @@ from agent_skill_eval.graders import LLMGrader
 from agent_skill_eval.harbor.export import export_suite
 from agent_skill_eval.hooks import HookError
 from agent_skill_eval.infra.subprocess import DEFAULT_HARBOR_JOB_TIMEOUT, run_cmd
-from agent_skill_eval.models import SIDE_EFFECT_LEVELS
+from agent_skill_eval.models import SIDE_EFFECT_LEVELS, AgentType
 from agent_skill_eval.reports import (
     _load_run_all_manifest_file,
     _write_run_all_junit,
@@ -111,10 +112,11 @@ def run(
         "--grader-key-file",
         help="Read the LLM grader API key from this file instead of environment variables",
     ),
-    grader_openwebui: bool = typer.Option(
-        False,
-        "--grader-openwebui",
-        help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        "-P",
+        help="Named profile from ase.toml / ~/.config/agent-skill-eval/config.toml, or built-in 'opencode'",
     ),
     codex_sandbox: Optional[str] = typer.Option(
         None,
@@ -286,17 +288,45 @@ def run(
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
 
+    resolved_profile = _resolve_cli_profile(profile)
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
-        grader_openwebui=grader_openwebui,
         grader_api=grader_api,
         allow_insecure_base_url=allow_insecure_base_url,
+        profile=resolved_profile,
     )
+    if resolved_profile is not None:
+        for agent_name, model_name in resolved_profile.agent_models.items():
+            try:
+                agent_enum = AgentType(agent_name)
+            except ValueError:
+                continue
+            if agent_enum in agent_types and agent_enum not in agent_model_map and model_name:
+                agent_model_map[agent_enum] = model_name
+        ep = grader.get("opencode_endpoint")
+        if ep is not None and AgentType.OPENCODE in agent_types and AgentType.OPENCODE not in agent_model_map:
+            agent_model_map[AgentType.OPENCODE] = ep.full_model
+        if harness_base_url is None and resolved_profile.harness_base_url:
+            harness_base_url = resolved_profile.harness_base_url
+        if reasoning_effort is None and resolved_profile.reasoning_effort:
+            reasoning_effort = resolved_profile.reasoning_effort
+        if agent_timeout is None and resolved_profile.agent_timeout is not None:
+            agent_timeout = resolved_profile.agent_timeout
+        if agent_retries is None and resolved_profile.agent_retries is not None:
+            agent_retries = resolved_profile.agent_retries
 
-    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]):
-        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
+    if grader["model"] and not LLMGrader.has_credentials(
+        grader["key_file"],
+        grader["api"],
+        grader["base_url"],
+        api_key=grader["api_key"],
+        api_key_env=grader["api_key_env"],
+    ):
+        missing = _missing_grader_credentials_message(
+            grader["key_file"], grader["api"], grader["base_url"], grader["api_key_env"]
+        )
         console.print(
             f"[yellow]Warning: {missing}. Assertions that need LLM rubric grading "
             "will be SKIPPED (not failed).[/yellow]"
@@ -341,6 +371,8 @@ def run(
         grader_base_url=grader["base_url"],
         grader_api=grader["api"],
         grader_key_file=grader["key_file"],
+        grader_api_key=grader["api_key"],
+        grader_api_key_env=grader["api_key_env"],
         grader_allowed_models=grader["allowed_models"],
         source_repo=source_repo,
         harness_base_url=harness_base_url,
@@ -354,7 +386,7 @@ def run(
         reasoning_effort=reasoning_effort,
         codex_sandbox=codex_sandbox,
         allow_external_skill_links=allow_external_skill_links,
-        allow_insecure_base_url=allow_insecure_base_url,
+        allow_insecure_base_url=grader["allow_insecure_base_url"],
         allow_host_exec=allow_host_exec,
         regrade_snapshot=not no_regrade_snapshot,
         keep_workspace=keep_workspace,
@@ -532,10 +564,11 @@ def run_all(
         "--grader-key-file",
         help="Read the LLM grader API key from this file instead of environment variables",
     ),
-    grader_openwebui: bool = typer.Option(
-        False,
-        "--grader-openwebui",
-        help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        "-P",
+        help="Named profile from ase.toml / ~/.config/agent-skill-eval/config.toml, or built-in 'opencode'",
     ),
     codex_sandbox: Optional[str] = typer.Option(
         None,
@@ -689,14 +722,34 @@ def run_all(
         raise typer.Exit(1)
     agent_types = _parse_agent_type_options(agents)
     agent_model_map = _parse_agent_models(agent_models, agent_types)
+    resolved_profile = _resolve_cli_profile(profile)
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
-        grader_openwebui=grader_openwebui,
         grader_api=grader_api,
         allow_insecure_base_url=allow_insecure_base_url,
+        profile=resolved_profile,
     )
+    if resolved_profile is not None:
+        for agent_name, model_name in resolved_profile.agent_models.items():
+            try:
+                agent_enum = AgentType(agent_name)
+            except ValueError:
+                continue
+            if agent_enum in agent_types and agent_enum not in agent_model_map and model_name:
+                agent_model_map[agent_enum] = model_name
+        ep = grader.get("opencode_endpoint")
+        if ep is not None and AgentType.OPENCODE in agent_types and AgentType.OPENCODE not in agent_model_map:
+            agent_model_map[AgentType.OPENCODE] = ep.full_model
+        if harness_base_url is None and resolved_profile.harness_base_url:
+            harness_base_url = resolved_profile.harness_base_url
+        if reasoning_effort is None and resolved_profile.reasoning_effort:
+            reasoning_effort = resolved_profile.reasoning_effort
+        if agent_timeout is None and resolved_profile.agent_timeout is not None:
+            agent_timeout = resolved_profile.agent_timeout
+        if agent_retries is None and resolved_profile.agent_retries is not None:
+            agent_retries = resolved_profile.agent_retries
     budget = _build_budget_config(
         max_input_tokens=max_input_tokens_per_case,
         max_non_cached_input_tokens=max_non_cached_input_tokens_per_case,
@@ -708,8 +761,16 @@ def run_all(
         action=budget_action,
     )
     pricing = _load_pricing_config(pricing_config)
-    if grader["model"] and not LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]):
-        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
+    if grader["model"] and not LLMGrader.has_credentials(
+        grader["key_file"],
+        grader["api"],
+        grader["base_url"],
+        api_key=grader["api_key"],
+        api_key_env=grader["api_key_env"],
+    ):
+        missing = _missing_grader_credentials_message(
+            grader["key_file"], grader["api"], grader["base_url"], grader["api_key_env"]
+        )
         console.print(
             f"[yellow]Warning: {missing}. Assertions that need LLM rubric grading "
             "will be SKIPPED (not failed).[/yellow]"
@@ -790,7 +851,7 @@ def run_all(
                 "grader_base_url": grader["base_url"],
                 "grader_api": grader["api"],
                 "grader_key_file": str(grader["key_file"]) if grader["key_file"] else None,
-                "grader_openwebui": grader["openwebui"],
+                "profile": grader["profile"],
                 "plan_only": plan_only,
                 "changed_only": True,
                 "base_ref": base_ref,
@@ -844,7 +905,7 @@ def run_all(
         "grader_base_url": grader["base_url"],
         "grader_api": grader["api"],
         "grader_key_file": str(grader["key_file"]) if grader["key_file"] else None,
-        "grader_openwebui": grader["openwebui"],
+        "profile": grader["profile"],
         "plan_only": plan_only,
         "changed_only": changed_only,
         "base_ref": base_ref if changed_only else None,
@@ -975,6 +1036,8 @@ def run_all(
                 grader_base_url=grader["base_url"],
                 grader_api=grader["api"],
                 grader_key_file=grader["key_file"],
+                grader_api_key=grader["api_key"],
+                grader_api_key_env=grader["api_key_env"],
                 grader_allowed_models=grader["allowed_models"],
                 source_repo=source_repo,
                 harness_base_url=harness_base_url,
@@ -988,7 +1051,7 @@ def run_all(
                 reasoning_effort=reasoning_effort,
                 codex_sandbox=codex_sandbox,
                 allow_external_skill_links=allow_external_skill_links,
-                allow_insecure_base_url=allow_insecure_base_url,
+                allow_insecure_base_url=grader["allow_insecure_base_url"],
                 allow_host_exec=allow_host_exec,
                 regrade_snapshot=not no_regrade_snapshot,
                 keep_workspace=keep_workspace,

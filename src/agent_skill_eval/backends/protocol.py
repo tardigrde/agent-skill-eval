@@ -41,6 +41,8 @@ class RunRequest:
     grader_base_url: str | None = None
     grader_api: str | None = None
     grader_key_file: Path | None = None
+    grader_api_key: str | None = field(default=None, repr=False)
+    grader_api_key_env: str | None = None
     grader_allowed_models: tuple[str, ...] | None = None
     source_repo: str | None = None
     harness_base_url: str | None = None

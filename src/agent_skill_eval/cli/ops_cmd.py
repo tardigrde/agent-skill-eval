@@ -21,6 +21,7 @@ from agent_skill_eval.cli.common import (
     _load_manifest,
     _missing_grader_credentials_message,
     _parse_agent_type_options,
+    _resolve_cli_profile,
 )
 from agent_skill_eval.git_state import repo_provider
 from agent_skill_eval.graders import GRADER_API_RESPONSES, LLMGrader
@@ -112,10 +113,11 @@ def doctor(
         "--grader-key-file",
         help="Read the LLM grader API key from this file instead of environment variables",
     ),
-    grader_openwebui: bool = typer.Option(
-        False,
-        "--grader-openwebui",
-        help="Use the DT OpenWebUI grader endpoint; only allows Gemini 3.1 Flash Lite",
+    profile: Optional[str] = typer.Option(
+        None,
+        "--profile",
+        "-P",
+        help="Named profile from ase.toml / ~/.config/agent-skill-eval/config.toml, or built-in 'opencode'",
     ),
 ):
     """Preflight local tools, skill metadata, eval files, and grader credentials."""
@@ -211,33 +213,49 @@ def doctor(
         " (names only; values never shown)",
     )
 
+    resolved_profile = _resolve_cli_profile(profile)
+    if resolved_profile is not None:
+        add_check("profile", "ok", f"active profile: {resolved_profile.name}")
+
     grader = _grader_settings(
         grader_model=grader_model,
         grader_base_url=grader_base_url,
         grader_key_file=grader_key_file,
-        grader_openwebui=grader_openwebui,
         grader_api=grader_api,
+        profile=resolved_profile,
     )
     grader_has_credentials = (
-        LLMGrader.has_credentials(grader["key_file"], grader["api"], grader["base_url"]) if grader["model"] else False
+        LLMGrader.has_credentials(
+            grader["key_file"],
+            grader["api"],
+            grader["base_url"],
+            api_key=grader["api_key"],
+            api_key_env=grader["api_key_env"],
+        )
+        if grader["model"]
+        else False
     )
     if grader["model"] and report and report.llm_assertions and not grader_has_credentials:
-        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
+        missing = _missing_grader_credentials_message(
+            grader["key_file"], grader["api"], grader["base_url"], grader["api_key_env"]
+        )
         add_check(
             "llm-grader",
             "fail",
             f"{len(report.llm_assertions)} assertion(s) need LLM grading, but {missing}",
         )
     elif grader["model"] and not grader_has_credentials:
-        missing = _missing_grader_credentials_message(grader["key_file"], grader["api"], grader["base_url"])
+        missing = _missing_grader_credentials_message(
+            grader["key_file"], grader["api"], grader["base_url"], grader["api_key_env"]
+        )
         add_check(
             "llm-grader",
             "warn",
             f"No grader API key available ({missing}); deterministic-only suites can still run",
         )
     elif grader["model"]:
-        if grader["openwebui"]:
-            backend = "OpenWebUI"
+        if grader["source"]:
+            backend = f"OpenCode ({grader['source']})"
         elif grader["api"] == GRADER_API_RESPONSES:
             backend = "Responses API"
         else:

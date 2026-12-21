@@ -19,17 +19,19 @@ from agent_skill_eval.analysis import (
     write_json,
 )
 from agent_skill_eval.cli.app import console
+from agent_skill_eval.config import (
+    OpenCodeEndpoint,
+    ProfileConfig,
+    resolve_profile,
+    resolve_profile_opencode_endpoint,
+)
 from agent_skill_eval.git_state import safe_git_env
 from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     GRADER_API_CHAT_COMPLETIONS,
     GRADER_API_RESPONSES,
     GRADER_APIS,
-    OPENWEBUI_GRADER_BASE_URL,
-    OPENWEBUI_GRADER_MODEL,
-    OPENWEBUI_GRADER_MODELS,
     _grader_api_key_env_names,
-    _split_grader_base_url,
     resolve_grader_api,
     validate_base_url,
 )
@@ -49,7 +51,6 @@ from agent_skill_eval.validation import (
 )
 
 AGENT_CHOICES = ", ".join(t.value for t in AgentType)
-OPENWEBUI_GRADER_KEY_FILE = Path("/tmp/openwebui.key")
 
 
 def _changed_paths_since(root: Path, base_ref: str) -> list[str]:
@@ -114,66 +115,101 @@ def _agent_model_manifest(agent_model_map: dict[AgentType, str]) -> dict[str, st
     return {agent.value: model for agent, model in sorted(agent_model_map.items(), key=lambda item: item[0].value)}
 
 
+def _resolve_cli_profile(profile_name: Optional[str]) -> Optional[ProfileConfig]:
+    """Resolve an optional ``--profile`` name (or ``default_profile`` from config)."""
+    name = profile_name if isinstance(profile_name, str) and profile_name.strip() else None
+    try:
+        return resolve_profile(name)
+    except (ValueError, OSError) as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+
+
 def _grader_settings(
     *,
     grader_model: Optional[str],
     grader_base_url: Optional[str],
     grader_key_file: Optional[Path],
-    grader_openwebui: bool,
     grader_api: Optional[str] = None,
     allow_insecure_base_url: bool = False,
+    profile: Optional[ProfileConfig] = None,
 ) -> dict:
     # None means the flag was absent (the Typer default), so an explicit
-    # '--grader-model <DEFAULT_GRADER_MODEL>' still wins over the env model.
-    # '' disables LLM grading and is never overridden by the environment.
+    # '--grader-model <DEFAULT_GRADER_MODEL>' still wins over profile/env models.
+    # '' disables LLM grading and is never overridden.
     model_explicit = isinstance(grader_model, str)
-    model = grader_model if model_explicit else DEFAULT_GRADER_MODEL
-    base_url = grader_base_url if isinstance(grader_base_url, str) else None
+    cli_base_url = grader_base_url if isinstance(grader_base_url, str) and grader_base_url.strip() else None
     key_file = Path(grader_key_file) if isinstance(grader_key_file, (str, Path)) else None
-    openwebui = grader_openwebui is True
-    allowed_models: tuple[str, ...] | None = None
+    api_explicit = grader_api if isinstance(grader_api, str) else None
+    allow_insecure = allow_insecure_base_url is True
 
-    if not isinstance(grader_api, str):
-        # Direct calls (tests, library use) pass the Typer OptionInfo default.
-        grader_api = None
-    if grader_api is not None and grader_api not in GRADER_APIS:
+    if api_explicit is not None and api_explicit not in GRADER_APIS:
         allowed = " or ".join(repr(a) for a in GRADER_APIS)
-        console.print(f"[red]--grader-api only allows {allowed}; got {grader_api!r}[/red]")
+        console.print(f"[red]--grader-api only allows {allowed}; got {api_explicit!r}[/red]")
         raise typer.Exit(1)
 
-    if openwebui:
-        # OpenWebUI is chat-completions only. Ambient env inference must not
-        # break it; only an explicit responses flag or an explicit
-        # /responses base URL conflicts.
-        explicit_base_api = _split_grader_base_url(base_url)[1] if base_url else None
-        if model and (grader_api == GRADER_API_RESPONSES or explicit_base_api == GRADER_API_RESPONSES):
-            console.print(
-                "[red]--grader-openwebui only supports the chat-completions grader API; "
-                "it cannot be combined with the responses grader API[/red]"
-            )
-            raise typer.Exit(1)
-        api = GRADER_API_CHAT_COMPLETIONS
-        if base_url:
-            base_url, _ = resolve_grader_api(None, base_url)
-    else:
-        base_url, api = resolve_grader_api(grader_api, base_url)
+    model: str = grader_model if isinstance(grader_model, str) else DEFAULT_GRADER_MODEL
+    base_url: str | None = cli_base_url
+    effective_api_arg: str | None = api_explicit
+    api_key: str | None = None
+    api_key_env: str | None = None
+    allowed_models: tuple[str, ...] | None = None
+    source: str | None = None
+    opencode_endpoint: OpenCodeEndpoint | None = None
 
-    if openwebui and model:
-        if model == DEFAULT_GRADER_MODEL:
-            model = OPENWEBUI_GRADER_MODEL
-        allowed_models = OPENWEBUI_GRADER_MODELS
-        if model not in allowed_models:
-            console.print(f"[red]--grader-openwebui only allows model {OPENWEBUI_GRADER_MODEL!r}; got {model!r}[/red]")
-            raise typer.Exit(1)
-        base_url = base_url or OPENWEBUI_GRADER_BASE_URL
-        key_file = key_file or OPENWEBUI_GRADER_KEY_FILE
+    if profile is not None:
+        if not model_explicit and profile.grader_model is not None:
+            model = profile.grader_model
+        if base_url is None and profile.grader_base_url:
+            base_url = profile.grader_base_url
+        if effective_api_arg is None and profile.grader_api:
+            effective_api_arg = profile.grader_api
+        if key_file is None and profile.grader_key_file:
+            key_file = Path(profile.grader_key_file).expanduser()
+        if profile.grader_key_env:
+            api_key_env = profile.grader_key_env
+        if profile.grader_allowed_models:
+            allowed_models = tuple(profile.grader_allowed_models)
+        if not allow_insecure and profile.allow_insecure_base_url is True:
+            allow_insecure = True
+
+        if profile.grader_source == "opencode" and model != "":
+            try:
+                opencode_endpoint = resolve_profile_opencode_endpoint(profile, cli_base_url=cli_base_url)
+            except (FileNotFoundError, ValueError) as e:
+                console.print(f"[red]{e}[/red]")
+                raise typer.Exit(1)
+            if opencode_endpoint is not None:
+                if not model_explicit and profile.grader_model is None:
+                    model = opencode_endpoint.model_id
+                if base_url is None:
+                    base_url = opencode_endpoint.base_url
+                if effective_api_arg is None:
+                    effective_api_arg = opencode_endpoint.api_shape
+                api_key = opencode_endpoint.api_key
+                source = opencode_endpoint.source
+
+    base_url, api = resolve_grader_api(effective_api_arg, base_url)
+
+    if allowed_models and model and model not in allowed_models:
+        allowed_str = ", ".join(repr(m) for m in allowed_models)
+        console.print(
+            f"[red]Profile {profile.name if profile else ''!r} only allows grader models {allowed_str}; "
+            f"got {model!r}[/red]"
+        )
+        raise typer.Exit(1)
 
     # In responses mode, RESPONSES_API_MODEL (then AGENTIC_CHAT_MODEL)
-    # supplies the model only when --grader-model was not given.
-    if api == GRADER_API_RESPONSES and not openwebui and model and not model_explicit:
+    # supplies the model only when neither --grader-model nor a profile gave one.
+    if (
+        api == GRADER_API_RESPONSES
+        and model
+        and not model_explicit
+        and (profile is None or profile.grader_model is None)
+        and opencode_endpoint is None
+    ):
         model = os.environ.get("RESPONSES_API_MODEL") or os.environ.get("AGENTIC_CHAT_MODEL") or model
 
-    allow_insecure = allow_insecure_base_url is True
     try:
         validate_base_url(base_url, allow_insecure=allow_insecure, what="grader base URL")
     except ValueError as e:
@@ -185,17 +221,26 @@ def _grader_settings(
         "base_url": base_url,
         "api": api,
         "key_file": key_file,
+        "api_key": api_key,
+        "api_key_env": api_key_env,
         "allowed_models": allowed_models,
-        "openwebui": bool(openwebui and model),
+        "profile": profile.name if profile else None,
+        "source": source,
+        "opencode_endpoint": opencode_endpoint,
         "allow_insecure_base_url": allow_insecure,
     }
 
 
 def _missing_grader_credentials_message(
-    key_file: Optional[Path], api: Optional[str] = None, base_url: Optional[str] = None
+    key_file: Optional[Path],
+    api: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key_env: Optional[str] = None,
 ) -> str:
     if key_file:
         return f"no readable grader API key file at {key_file}"
+    if api_key_env:
+        return f"environment variable {api_key_env} is not set"
     names = _grader_api_key_env_names(api, base_url)
     return f"no {' or '.join(names)} set"
 
@@ -511,7 +556,12 @@ def _append_manifest_rerun_context(args: list[str], manifest: dict, agent: str) 
     if manifest.get("grader_key_file"):
         args.extend(["--grader-key-file", str(manifest["grader_key_file"])])
     if manifest.get("grader_openwebui"):
-        args.append("--grader-openwebui")
+        raise ValueError(
+            "Legacy manifest used removed '--grader-openwebui'; migrate to a named profile in "
+            "ase.toml or ~/.config/agent-skill-eval/config.toml (for example '--profile openwebui')."
+        )
+    if manifest.get("profile"):
+        args.extend(["--profile", str(manifest["profile"])])
     if manifest.get("source_repo"):
         args.extend(["--source-repo", str(manifest["source_repo"])])
     if manifest.get("pricing_config"):

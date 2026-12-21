@@ -12,10 +12,8 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_skill_eval.cli import _discover_eval_suites, _discover_skills, _grader_settings, _parse_agent_models, app
+from agent_skill_eval.config import ProfileConfig
 from agent_skill_eval.graders import (
-    DEFAULT_GRADER_MODEL,
-    OPENWEBUI_GRADER_BASE_URL,
-    OPENWEBUI_GRADER_MODEL,
     grade_assertions,
 )
 from agent_skill_eval.harnesses import ClaudeCodeHarness, CodexHarness, OpenCodeHarness, get_harness
@@ -175,28 +173,42 @@ class TestSkippedGrading:
         assert "LLM grading error" in results[0].evidence
 
 
-class TestOpenWebUIGraderOptions:
-    def test_openwebui_rewrites_default_model_and_key_file(self):
+class TestProfileGraderOptions:
+    def test_profile_applies_model_base_url_and_key_file(self, tmp_path):
+        key_file = tmp_path / "judge.key"
+        key_file.write_text("secret-key\n")
+        profile = ProfileConfig(
+            name="custom-local",
+            grader_model="custom-judge-1",
+            grader_base_url="http://localhost:8080/api",
+            grader_key_file=str(key_file),
+            grader_allowed_models=["custom-judge-1"],
+        )
         settings = _grader_settings(
-            grader_model=DEFAULT_GRADER_MODEL,
+            grader_model=None,
             grader_base_url=None,
             grader_key_file=None,
-            grader_openwebui=True,
+            profile=profile,
         )
 
-        assert settings["model"] == OPENWEBUI_GRADER_MODEL
-        assert settings["base_url"] == OPENWEBUI_GRADER_BASE_URL
-        assert settings["key_file"] == Path("/tmp/openwebui.key")
-        assert settings["allowed_models"] == (OPENWEBUI_GRADER_MODEL,)
-        assert settings["openwebui"] is True
+        assert settings["model"] == "custom-judge-1"
+        assert settings["base_url"] == "http://localhost:8080/api"
+        assert settings["key_file"] == key_file
+        assert settings["allowed_models"] == ("custom-judge-1",)
+        assert settings["profile"] == "custom-local"
 
-    def test_openwebui_rejects_other_models(self):
+    def test_profile_rejects_disallowed_model(self):
+        profile = ProfileConfig(
+            name="custom-local",
+            grader_model="custom-judge-1",
+            grader_allowed_models=["custom-judge-1"],
+        )
         with pytest.raises(Exception):
             _grader_settings(
                 grader_model="other/model",
                 grader_base_url=None,
                 grader_key_file=None,
-                grader_openwebui=True,
+                profile=profile,
             )
 
 

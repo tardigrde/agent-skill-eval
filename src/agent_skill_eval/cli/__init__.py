@@ -12,7 +12,6 @@ from agent_skill_eval.cli.app import app, console, main
 from agent_skill_eval.cli.common import (
     AGENT_CHOICES,
     CODEX_SANDBOXES,
-    OPENWEBUI_GRADER_KEY_FILE,
     _append_manifest_rerun_context,
     _cleanup_iteration,
     _cleanup_manifest,
@@ -21,6 +20,7 @@ from agent_skill_eval.cli.common import (
     _grader_settings,
     _parse_agent_models,
     _parse_agent_type_options,
+    _resolve_cli_profile,
     _validate_codex_sandbox,
 )
 from agent_skill_eval.cli.grade_cmd import grade
@@ -49,7 +49,6 @@ __all__ = [
     "CODEX_SANDBOXES",
     "DISCOVERY_IGNORED_DIRS",
     "LLMGrader",
-    "OPENWEBUI_GRADER_KEY_FILE",
     "_append_manifest_rerun_context",
     "_benchmark_rows",
     "_cleanup_iteration",
@@ -63,6 +62,7 @@ __all__ = [
     "_ops_cmd",
     "_parse_agent_models",
     "_parse_agent_type_options",
+    "_resolve_cli_profile",
     "_print_html_report",
     "_print_markdown_report",
     "_print_run_all_html",

@@ -37,7 +37,7 @@ RESPONSES_API_API_KEY=<your key>
 agent-skill-eval run ...           # uses the Responses API with the env model and endpoint
 ```
 
-`--grader-openwebui` stays chat-completions only. Ambient env vars do not affect it; only an explicit `--grader-api responses` or an explicit `/responses` base URL conflicts with it.
+Named profiles in `ase.toml` or `~/.config/agent-skill-eval/config.toml` (selected with `--profile <name>`) can pin a custom `grader_base_url`, `grader_model`, `grader_api`, `grader_key_file`, `grader_key_env`, and `grader_allowed_models`. The built-in `--profile opencode` profile discovers your configured OpenCode provider endpoint and API key automatically without storing any secrets in config or mutating `os.environ`.
 
 ### Judge independence
 

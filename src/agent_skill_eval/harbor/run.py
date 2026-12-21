@@ -62,6 +62,8 @@ class HarborRunOptions:
     grader_model: str = ""
     grader_base_url: Optional[str] = None
     grader_key_file: Optional[Path] = None
+    grader_api_key: Optional[str] = field(default=None, repr=False)
+    grader_api_key_env: Optional[str] = None
     grader_allowed_models: Optional[tuple[str, ...]] = None
     eval_ids: list[str] = field(default_factory=list)
     side_effect_levels: list[str] = field(default_factory=list)
@@ -610,12 +612,20 @@ def _run_harbor_locked(
 def _make_grader(options: HarborRunOptions):
     if not options.grader_model:
         return None
-    if not LLMGrader.has_credentials(options.grader_key_file, options.grader_api, options.grader_base_url):
+    if not LLMGrader.has_credentials(
+        options.grader_key_file,
+        options.grader_api,
+        options.grader_base_url,
+        api_key=options.grader_api_key,
+        api_key_env=options.grader_api_key_env,
+    ):
         return None
     return LLMGrader(
         model=options.grader_model,
         base_url=options.grader_base_url,
         api_key_file=options.grader_key_file,
+        api_key=options.grader_api_key,
+        api_key_env=options.grader_api_key_env,
         allowed_models=options.grader_allowed_models,
         api=options.grader_api,
         allow_insecure_base_url=options.allow_insecure_base_url,
