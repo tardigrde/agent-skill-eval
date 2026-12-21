@@ -37,6 +37,7 @@ from agent_skill_eval.graders import (
 )
 from agent_skill_eval.harnesses import HARNESSES, detect_skill_invocation, get_cli_version, get_harness
 from agent_skill_eval.hooks import apply_post_grade_hooks, run_suite_hooks
+from agent_skill_eval.infra.subprocess import DEFAULT_LOCAL_CMD_TIMEOUT, run_cmd
 from agent_skill_eval.models import (
     AgentType,
     AssertionResult,
@@ -865,10 +866,12 @@ class EvalRunner:
 
         if eval_case.stage_files and fixture_files:
             for name in fixture_files:
-                subprocess.run(
+                run_cmd(
                     ["git", "add", "--", name],
                     cwd=workspace,
+                    timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                     capture_output=True,
+                    text=False,
                     check=False,
                     env=safe_git_env(workspace),
                 )
@@ -1056,28 +1059,32 @@ class EvalRunner:
             # ∪ current status (post-hooks) ∪ committed diff name list.
             changed_now = set(post_state.changed_files)
             try:
-                status_now = subprocess.run(
+                status_now = run_cmd(
                     ["git", "status", "--porcelain"],
                     cwd=workspace,
+                    timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                     capture_output=True,
                     text=True,
                     check=False,
                     env=safe_git_env(workspace),
                 )
-                for line in status_now.stdout.splitlines():
+                status_stdout = status_now.stdout if isinstance(status_now.stdout, str) else ""
+                for line in status_stdout.splitlines():
                     if len(line) >= 4 and line[3:].strip():
                         changed_now.add(line[3:].strip())
                 if pre_state.head_sha and post_state.head_sha and pre_state.head_sha != post_state.head_sha:
-                    diff_now = subprocess.run(
+                    diff_now = run_cmd(
                         ["git", "diff", "--name-only", pre_state.head_sha, post_state.head_sha],
                         cwd=workspace,
+                        timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                         capture_output=True,
                         text=True,
                         check=False,
                         env=safe_git_env(workspace),
                     )
-                    changed_now.update(line.strip() for line in diff_now.stdout.splitlines() if line.strip())
-            except OSError:
+                    diff_stdout = diff_now.stdout if isinstance(diff_now.stdout, str) else ""
+                    changed_now.update(line.strip() for line in diff_stdout.splitlines() if line.strip())
+            except (OSError, subprocess.SubprocessError):
                 pass
             try:
                 manifest = capture_snapshot(

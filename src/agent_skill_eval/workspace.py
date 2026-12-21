@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 import uuid
 from pathlib import Path
@@ -9,6 +8,11 @@ from pathlib import Path
 from rich.console import Console
 
 from agent_skill_eval.git_state import safe_git_env
+from agent_skill_eval.infra.subprocess import (
+    DEFAULT_GIT_NETWORK_TIMEOUT,
+    DEFAULT_LOCAL_CMD_TIMEOUT,
+    run_cmd,
+)
 
 console = Console()
 
@@ -152,12 +156,22 @@ class WorkspaceManager:
         # .git/config or hooks: use safe env (hooks/fsmonitor disabled).
         # Identity still comes from the repo-local config set at init/clone.
         env = safe_git_env(workspace)
-        subprocess.run(["git", "add", "-A"], cwd=workspace, capture_output=True, check=True, env=env)
+        run_cmd(
+            ["git", "add", "-A"],
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=False,
+            check=True,
+            env=env,
+        )
         if not allow_empty:
-            staged = subprocess.run(
+            staged = run_cmd(
                 ["git", "diff", "--cached", "--quiet"],
                 cwd=workspace,
+                timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
                 capture_output=True,
+                text=False,
                 check=False,
                 env=safe_git_env(workspace),
             )
@@ -166,7 +180,15 @@ class WorkspaceManager:
         commit_args = ["git", "commit", "-m", message]
         if allow_empty:
             commit_args.append("--allow-empty")
-        subprocess.run(commit_args, cwd=workspace, capture_output=True, check=True, env=env)
+        run_cmd(
+            commit_args,
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=False,
+            check=True,
+            env=env,
+        )
         return True
 
     def commit_paths(self, workspace: Path, paths: list[Path], message: str) -> bool:
@@ -178,23 +200,35 @@ class WorkspaceManager:
         if not paths:
             return False
         env = safe_git_env(workspace)
-        subprocess.run(
+        run_cmd(
             ["git", "add", "-A", "--", *(str(path) for path in paths)],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
             env=env,
         )
-        staged = subprocess.run(
+        staged = run_cmd(
             ["git", "diff", "--cached", "--quiet"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=False,
             env=safe_git_env(workspace),
         )
         if staged.returncode == 0:
             return False
-        subprocess.run(["git", "commit", "-m", message], cwd=workspace, capture_output=True, check=True, env=env)
+        run_cmd(
+            ["git", "commit", "-m", message],
+            cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
+            capture_output=True,
+            text=False,
+            check=True,
+            env=env,
+        )
         return True
 
     def _clone_repo(self, workspace: Path) -> None:
@@ -204,7 +238,8 @@ class WorkspaceManager:
             raise ValueError("Refusing to clone a source repo with the ext:: transport.")
         # Keep global config (credential helpers, rewrites) for clone/push,
         # but disable repo-executable config and ext transports per-command.
-        subprocess.run(
+        assert self.source_repo is not None
+        run_cmd(
             [
                 "git",
                 "-c",
@@ -217,39 +252,51 @@ class WorkspaceManager:
                 self.source_repo,
                 str(workspace),
             ],
+            timeout=DEFAULT_GIT_NETWORK_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
-        subprocess.run(
+        run_cmd(
             ["git", "config", "user.email", "eval@agent-skill-eval.local"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
-        subprocess.run(
+        run_cmd(
             ["git", "config", "user.name", "Skill Eval"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
 
     def _init_git_repo(self, workspace: Path) -> None:
-        subprocess.run(
+        run_cmd(
             ["git", "init", "-b", "main"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
-        subprocess.run(
+        run_cmd(
             ["git", "config", "user.email", "eval@agent-skill-eval.local"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
-        subprocess.run(
+        run_cmd(
             ["git", "config", "user.name", "Skill Eval"],
             cwd=workspace,
+            timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
             capture_output=True,
+            text=False,
             check=True,
         )
 

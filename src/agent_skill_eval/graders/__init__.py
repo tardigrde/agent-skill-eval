@@ -7,6 +7,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -794,6 +795,7 @@ class DeterministicGrader:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
             env=safe_git_env(ws),
         )
         if status.returncode == 0 and status.stdout.strip():
@@ -816,6 +818,7 @@ class DeterministicGrader:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=60,
                 env=safe_git_env(ws),
             )
             if diff.returncode == 0 and diff.stdout.strip():
@@ -937,6 +940,7 @@ class DeterministicGrader:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
             env=safe_git_env(ws),
         )
         if status.returncode != 0:
@@ -1671,6 +1675,27 @@ def _extract_json_text(text: str) -> str:
     return text
 
 
+DEFAULT_GRADER_TIMEOUT = 60.0
+DEFAULT_GRADER_MAX_RETRIES = 2
+
+
+def _resolve_grader_timeout(timeout: float | None) -> float:
+    if timeout is not None:
+        if timeout <= 0:
+            raise ValueError(f"Grader timeout must be positive, got {timeout!r}")
+        return float(timeout)
+    raw = os.environ.get("ASE_GRADER_TIMEOUT", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ASE_GRADER_TIMEOUT value: {raw!r}") from exc
+        if parsed <= 0:
+            raise ValueError(f"ASE_GRADER_TIMEOUT must be positive, got {parsed!r}")
+        return parsed
+    return DEFAULT_GRADER_TIMEOUT
+
+
 class LLMGrader:
     def __init__(
         self,
@@ -1680,6 +1705,8 @@ class LLMGrader:
         allowed_models: tuple[str, ...] | list[str] | None = None,
         api: str | None = None,
         allow_insecure_base_url: bool = False,
+        timeout: float | None = None,
+        max_retries: int = DEFAULT_GRADER_MAX_RETRIES,
     ):
         normalized_base, resolved_api = resolve_grader_api(api, base_url)
         validate_base_url(normalized_base, allow_insecure=allow_insecure_base_url, what="grader base URL")
@@ -1692,7 +1719,10 @@ class LLMGrader:
         self.model = model
         self.api_key_file = Path(api_key_file) if api_key_file else None
         self.allowed_models = tuple(allowed_models) if allowed_models else None
+        self.timeout = _resolve_grader_timeout(timeout)
+        self.max_retries = max(0, int(max_retries))
         self._client = None
+        self._client_lock = threading.Lock()
         if self.allowed_models and self.model not in self.allowed_models:
             allowed = ", ".join(self.allowed_models)
             raise ValueError(f"Grader model {self.model!r} is not allowed for this backend; choose one of: {allowed}")
@@ -1737,14 +1767,20 @@ class LLMGrader:
                 "Install agent-skill-eval with its default dependencies."
             )
         if self._client is None:
-            api_key = self._resolve_api_key()
-            effective_base = _effective_grader_base_url(self.base_url, self.api) or DEFAULT_GRADER_BASE_URL
-            validate_base_url(effective_base, allow_insecure=self.allow_insecure_base_url, what="grader base URL")
-            base_url, _ = _split_grader_base_url(effective_base)
-            self._client = OpenAI(
-                api_key=api_key,
-                base_url=base_url,
-            )
+            with self._client_lock:
+                if self._client is None:
+                    api_key = self._resolve_api_key()
+                    effective_base = _effective_grader_base_url(self.base_url, self.api) or DEFAULT_GRADER_BASE_URL
+                    validate_base_url(
+                        effective_base, allow_insecure=self.allow_insecure_base_url, what="grader base URL"
+                    )
+                    base_url, _ = _split_grader_base_url(effective_base)
+                    self._client = OpenAI(
+                        api_key=api_key,
+                        base_url=base_url,
+                        timeout=self.timeout,
+                        max_retries=self.max_retries,
+                    )
         return self._client
 
     def _responses_reply(self, system_prompt: str, prompt: str) -> tuple[str, str]:

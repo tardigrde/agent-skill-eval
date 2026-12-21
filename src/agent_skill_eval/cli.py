@@ -21,12 +21,10 @@ from rich.console import Console
 from rich.markup import escape as markup_escape
 from rich.table import Table
 
-load_dotenv()
-
-from agent_skill_eval import __version__  # noqa: E402
-from agent_skill_eval.atomic import write_json_atomic  # noqa: E402
-from agent_skill_eval.git_state import repo_provider, safe_git_env  # noqa: E402
-from agent_skill_eval.graders import (  # noqa: E402
+from agent_skill_eval import __version__
+from agent_skill_eval.atomic import write_json_atomic
+from agent_skill_eval.git_state import repo_provider, safe_git_env
+from agent_skill_eval.graders import (
     DEFAULT_GRADER_MODEL,
     GRADER_API_CHAT_COMPLETIONS,
     GRADER_API_RESPONSES,
@@ -42,9 +40,15 @@ from agent_skill_eval.graders import (  # noqa: E402
     summarize_assertion_results,
     validate_base_url,
 )
-from agent_skill_eval.harnesses import HARNESSES, get_cli_version, strip_terminal_escapes  # noqa: E402
-from agent_skill_eval.hooks import HookError  # noqa: E402
-from agent_skill_eval.models import (  # noqa: E402
+from agent_skill_eval.harnesses import HARNESSES, get_cli_version, strip_terminal_escapes
+from agent_skill_eval.hooks import HookError
+from agent_skill_eval.infra.logging import configure_logging
+from agent_skill_eval.infra.subprocess import (
+    DEFAULT_GIT_NETWORK_TIMEOUT,
+    DEFAULT_LOCAL_CMD_TIMEOUT,
+    run_cmd,
+)
+from agent_skill_eval.models import (
     SIDE_EFFECT_LEVELS,
     AgentType,
     AssertionResult,
@@ -56,13 +60,13 @@ from agent_skill_eval.models import (  # noqa: E402
     SideEffectContract,
     TimingData,
 )
-from agent_skill_eval.runner import EvalRunner, apply_side_effect_contract, eval_case_hash  # noqa: E402
-from agent_skill_eval.skills import SkillInstaller  # noqa: E402
-from agent_skill_eval.snapshot import fixture_hashes as _fixture_hashes  # noqa: E402
-from agent_skill_eval.snapshot import load_snapshot  # noqa: E402
-from agent_skill_eval.summary import build_summary_from_artifacts, load_summary  # noqa: E402
-from agent_skill_eval.summary import leaf_config_dirs as _leaf_config_dirs  # noqa: E402
-from agent_skill_eval.validation import (  # noqa: E402
+from agent_skill_eval.runner import EvalRunner, apply_side_effect_contract, eval_case_hash
+from agent_skill_eval.skills import SkillInstaller
+from agent_skill_eval.snapshot import fixture_hashes as _fixture_hashes
+from agent_skill_eval.snapshot import load_snapshot
+from agent_skill_eval.summary import build_summary_from_artifacts, load_summary
+from agent_skill_eval.summary import leaf_config_dirs as _leaf_config_dirs
+from agent_skill_eval.validation import (
     EvalSuiteValidationError,
     EvalSuiteValidationReport,
     load_and_validate_suite,
@@ -186,17 +190,20 @@ def _write_run_all_junit(manifest: dict, path: Path) -> Path:
 
 
 def _changed_paths_since(root: Path, base_ref: str) -> list[str]:
-    result = subprocess.run(
+    result = run_cmd(
         ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
         cwd=root,
+        timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
         capture_output=True,
         text=True,
         check=False,
         env=safe_git_env(root),
     )
     if result.returncode != 0:
-        raise EvalSuiteValidationError(result.stderr.strip() or f"git diff failed for base ref {base_ref!r}")
-    return sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
+        stderr = result.stderr if isinstance(result.stderr, str) else ""
+        raise EvalSuiteValidationError(stderr.strip() or f"git diff failed for base ref {base_ref!r}")
+    stdout = result.stdout if isinstance(result.stdout, str) else ""
+    return sorted(line.strip() for line in stdout.splitlines() if line.strip())
 
 
 def _path_touches_pair(changed_path: str, pair: dict) -> bool:
@@ -388,8 +395,12 @@ def main(
     version: Optional[bool] = typer.Option(
         None, "--version", "-v", callback=_version_callback, is_eager=True, help="Show version and exit"
     ),
+    verbose: bool = typer.Option(False, "--verbose", help="Enable debug logging to stderr"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Only log errors to stderr"),
 ) -> None:
     """Evaluate agent skills across OpenCode, Claude Code, Codex, and Fake."""
+    load_dotenv()
+    configure_logging(verbose=verbose, quiet=quiet)
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
         raise typer.Exit()
@@ -1864,7 +1875,7 @@ def _cleanup_manifest(manifest: CleanupManifest, source_repo: Optional[str]) -> 
             continue
         # Keep global config (credentials) but disable repo-executable
         # config and ext transports per-command, as for clone.
-        result = subprocess.run(
+        result = run_cmd(
             [
                 "git",
                 "-c",
@@ -1878,39 +1889,43 @@ def _cleanup_manifest(manifest: CleanupManifest, source_repo: Optional[str]) -> 
                 "--delete",
                 branch,
             ],
+            timeout=DEFAULT_GIT_NETWORK_TIMEOUT,
             capture_output=True,
             text=True,
         )
         if result.returncode == 0:
             console.print(f"  [dim]Deleted branch {branch}[/dim]")
         else:
-            console.print(
-                f"  [yellow]Could not delete branch {branch}: {result.stderr.strip() or 'unknown error'}[/yellow]"
-            )
+            stderr = result.stderr if isinstance(result.stderr, str) else ""
+            console.print(f"  [yellow]Could not delete branch {branch}: {stderr.strip() or 'unknown error'}[/yellow]")
 
 
 def _close_github_pr(pr_number: int, project: str) -> None:
-    result = subprocess.run(
+    result = run_cmd(
         ["gh", "pr", "close", str(pr_number), "--repo", project],
+        timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
         capture_output=True,
         text=True,
     )
     if result.returncode == 0:
         console.print(f"  [dim]Closed PR #{pr_number}[/dim]")
     else:
-        console.print(f"  [yellow]Could not close PR #{pr_number}: {result.stderr.strip() or 'unknown error'}[/yellow]")
+        stderr = result.stderr if isinstance(result.stderr, str) else ""
+        console.print(f"  [yellow]Could not close PR #{pr_number}: {stderr.strip() or 'unknown error'}[/yellow]")
 
 
 def _close_gitlab_mr(mr_number: int, project: str) -> None:
-    result = subprocess.run(
+    result = run_cmd(
         ["glab", "mr", "close", str(mr_number), "-R", project],
+        timeout=DEFAULT_LOCAL_CMD_TIMEOUT,
         capture_output=True,
         text=True,
     )
     if result.returncode == 0:
         console.print(f"  [dim]Closed MR !{mr_number}[/dim]")
     else:
-        console.print(f"  [yellow]Could not close MR !{mr_number}: {result.stderr.strip() or 'unknown error'}[/yellow]")
+        stderr = result.stderr if isinstance(result.stderr, str) else ""
+        console.print(f"  [yellow]Could not close MR !{mr_number}: {stderr.strip() or 'unknown error'}[/yellow]")
 
 
 @app.command()
@@ -2241,8 +2256,8 @@ def grade(
                     for warning in _fingerprint_warnings(snapshot["manifest"], eval_id):
                         console.print(f"  [yellow]Fingerprint warning ({eval_id}): {warning}[/yellow]")
 
-                def _load_recorded_state(name: str) -> GitStateSnapshot | None:
-                    state_path = config_dir / "outputs" / name
+                def _load_recorded_state(name: str, _config_dir: Path = config_dir) -> GitStateSnapshot | None:
+                    state_path = _config_dir / "outputs" / name
                     if not state_path.exists():
                         return None
                     try:

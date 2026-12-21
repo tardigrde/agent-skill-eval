@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from agent_skill_eval.harbor.importer import import_job
 from agent_skill_eval.harbor.models import HarborExportManifest
 from agent_skill_eval.harbor.remote import snapshot_remote
 from agent_skill_eval.hooks import run_suite_hooks
+from agent_skill_eval.infra.subprocess import DEFAULT_HARBOR_JOB_TIMEOUT, run_cmd
 from agent_skill_eval.models import AgentType, BudgetConfig
 from agent_skill_eval.runner import compute_benchmark
 from agent_skill_eval.skills import SkillInstaller
@@ -323,7 +323,18 @@ def run_harbor(options: HarborRunOptions) -> Path:
                         "run_index": index,
                         "should_trigger": bool(getattr(case, "should_trigger", True)),
                     }
-            completed = subprocess.run([harbor_bin, "run", "-c", str(config_path), "--yes"], check=False)
+            per_trial_timeout = float(options.agent_timeout) if options.agent_timeout else 300.0
+            job_timeout = max(
+                DEFAULT_HARBOR_JOB_TIMEOUT,
+                per_trial_timeout * max(len(task_names), 1) * max(options.runs, 1) + 600.0,
+            )
+            completed = run_cmd(
+                [harbor_bin, "run", "-c", str(config_path), "--yes"],
+                timeout=job_timeout,
+                capture_output=False,
+                text=False,
+                check=False,
+            )
             job_dir = jobs_dir / job_name
             if completed.returncode != 0:
                 failed_jobs.append(f"{job_name} (exit {completed.returncode})")

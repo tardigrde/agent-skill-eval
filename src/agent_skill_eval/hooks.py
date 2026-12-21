@@ -47,7 +47,7 @@ def run_hook_command(command: str, env_extra: dict[str, str]) -> dict:
     env.update({k: v for k, v in env_extra.items() if v is not None})
     timeout = _hook_timeout()
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S602 - user-configured shell hook
             command,
             shell=True,
             capture_output=True,

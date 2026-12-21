@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -26,21 +26,30 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: ruff check src/ tests/
       - run: ruff format --check src/ tests/
+      - run: mypy src/agent_skill_eval/infra
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          python-version: "3.12"
+      - run: pip-audit --strict --progress-spinner off
 
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install Harbor (Python 3.12+ only)
-        if: matrix.python-version != '3.11'
+      - name: Install Harbor
         run: pip install -e ".[harbor]"
-      - run: pytest -v --junitxml=results.xml --cov=agent_skill_eval --cov-report=xml:coverage.xml
+      - run: pytest -n 4 --dist loadscope -v --junitxml=results.xml --cov=agent_skill_eval --cov-report=xml:coverage.xml
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

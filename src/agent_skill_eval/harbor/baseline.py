@@ -56,13 +56,14 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             env = {**safe_git_env(repo), **_COMMIT_ENV}
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, env=env)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, capture_output=True, timeout=60)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True, timeout=60, env=env)
             subprocess.run(
                 ["git", "commit", "-q", "--allow-empty", "-m", "baseline"],
                 cwd=repo,
                 check=True,
                 capture_output=True,
+                timeout=60,
                 env=env,
             )
             tree = subprocess.run(
@@ -71,6 +72,7 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=60,
                 env=env,
             ).stdout.strip()
             commit = subprocess.run(
@@ -79,6 +81,7 @@ def _git_baseline(root: Path) -> tuple[Optional[str], Optional[str]]:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=60,
                 env=env,
             ).stdout.strip()
             return tree or None, commit or None
@@ -144,6 +147,7 @@ def baseline_commit(workspace: Path) -> Optional[str]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -164,6 +168,7 @@ def is_ancestor(workspace: Path, ancestor: str, descendant: str = "HEAD") -> boo
             cwd=workspace,
             check=False,
             capture_output=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -180,6 +185,7 @@ def baseline_tree(workspace: Path, sha: str) -> Optional[str]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):
@@ -196,6 +202,7 @@ def baseline_commit_subject(workspace: Path, sha: str) -> str:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
             env=safe_git_env(workspace),
         )
     except (OSError, subprocess.SubprocessError):

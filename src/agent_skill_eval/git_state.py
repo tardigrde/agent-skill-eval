@@ -76,14 +76,18 @@ def safe_git_env(workspace: Path | None = None) -> dict[str, str]:
 
 
 def _run(args: list[str], cwd: Path) -> str:
-    result = subprocess.run(
-        args,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=safe_git_env(cwd),
-    )
+    try:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=safe_git_env(cwd),
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout or ""
 
 

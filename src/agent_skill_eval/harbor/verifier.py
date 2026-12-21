@@ -235,9 +235,10 @@ def _git_probe(workspace: Path) -> dict[str, Any]:
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
             env=safe_git_env(workspace),
         )
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return {"error": str(exc)}
     return {
         "returncode": result.returncode,
