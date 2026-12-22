@@ -852,6 +852,47 @@ def _truncate_head_tail(text: str, max_chars: int) -> str:
     return f"{text[:half]}\n... [{omitted} chars omitted] ...\n{text[-half:]}"
 
 
+def _final_assistant_text(agent_output: str) -> str:
+    """Return the agent's last message from a JSONL transcript, or "" when there is none."""
+    final = ""
+    for line in agent_output.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        text: Any = None
+        part = event.get("part")
+        item = event.get("item")
+        if event.get("type") == "text" and isinstance(part, dict):  # OpenCode
+            text = part.get("text")
+        elif isinstance(item, dict) and item.get("type") == "agent_message":  # Codex
+            text = item.get("text")
+        elif event.get("type") == "result":  # Claude Code
+            text = event.get("result")
+        if isinstance(text, str) and text.strip():
+            final = text.strip()
+    return final
+
+
+def _bounded_agent_output(agent_output: str, max_chars: int) -> str:
+    """Truncate a transcript, but always keep the agent's final message.
+
+    Head+tail truncation alone can drop the final answer when other text follows
+    it, and the judge then fails a run that was correct.
+    """
+    if len(agent_output) <= max_chars:
+        return agent_output
+    final = _final_assistant_text(agent_output)
+    if not final or max_chars < 400:
+        return _truncate_head_tail(agent_output, max_chars)
+    header = f"[final assistant message]\n{_truncate_head_tail(final, max_chars // 2)}\n\n[transcript, truncated]\n"
+    return header + _truncate_head_tail(agent_output, max_chars - len(header))
+
+
 def _scrub_secret_values(text: str, secret_values: tuple[str, ...] | list[str]) -> str:
     if not text or not secret_values:
         return text
@@ -1050,7 +1091,7 @@ def build_judge_context(
         "state_summary": _scrub_secret_values(state_summary, secret_values),
         "file_listing": _scrub_secret_values(file_listing, secret_values),
         "file_contents": _scrub_secret_values(file_contents, secret_values),
-        "agent_output": _scrub_secret_values(_truncate_head_tail(agent_output, max_output_chars), secret_values),
+        "agent_output": _scrub_secret_values(_bounded_agent_output(agent_output, max_output_chars), secret_values),
     }
 
 

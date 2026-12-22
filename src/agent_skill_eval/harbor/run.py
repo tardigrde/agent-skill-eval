@@ -28,6 +28,7 @@ from agent_skill_eval.hooks import run_suite_hooks
 from agent_skill_eval.infra.subprocess import DEFAULT_HARBOR_JOB_TIMEOUT, run_cmd
 from agent_skill_eval.models import AgentType, BudgetConfig
 from agent_skill_eval.progress import ProgressLog
+from agent_skill_eval.redaction import credential_values, redact_tree
 from agent_skill_eval.runner import compute_benchmark
 from agent_skill_eval.skills import SkillInstaller
 from agent_skill_eval.summary import build_run_summary, write_run_summary
@@ -477,48 +478,60 @@ def _run_harbor_locked(
             missing_result_err = f"Harbor did not write a result for {jname}: {job_dir}"
         return jname, completed.returncode, job_dir, missing_result_err
 
-    job_outcomes: list[tuple[str, int, Path, str | None]] = []
-    if job_workers <= 1:
-        for spec in job_specs:
-            job_outcomes.append(_execute_job(spec))
-    else:
-        with ThreadPoolExecutor(max_workers=job_workers) as pool:
-            futures = [pool.submit(_execute_job, spec) for spec in job_specs]
-            for fut in futures:
-                job_outcomes.append(fut.result())
+    try:
+        job_outcomes: list[tuple[str, int, Path, str | None]] = []
+        if job_workers <= 1:
+            for spec in job_specs:
+                job_outcomes.append(_execute_job(spec))
+        else:
+            with ThreadPoolExecutor(max_workers=job_workers) as pool:
+                futures = [pool.submit(_execute_job, spec) for spec in job_specs]
+                for fut in futures:
+                    job_outcomes.append(fut.result())
 
-    for jname, returncode, job_dir, missing_result_err in job_outcomes:
-        if returncode != 0:
-            failed_jobs.append(f"{jname} (exit {returncode})")
-        # Keep results from arms that did finish, even if another arm failed.
-        if (job_dir / "result.json").is_file():
-            job_dirs.append(job_dir)
-        elif missing_result_err:
-            raise RuntimeError(missing_result_err)
+        for jname, returncode, job_dir, missing_result_err in job_outcomes:
+            if returncode != 0:
+                failed_jobs.append(f"{jname} (exit {returncode})")
+            # Keep results from arms that did finish, even if another arm failed.
+            if (job_dir / "result.json").is_file():
+                job_dirs.append(job_dir)
+            elif missing_result_err:
+                raise RuntimeError(missing_result_err)
 
-    remote_pair = None
-    if remote_pre is not None and options.source_repo:
-        remote_pair = (remote_pre, snapshot_remote(options.source_repo))
-    results: dict[str, dict] = {}
-    progress.emit("harbor_import_started", jobs=len(job_dirs), grader_concurrency=options.grader_concurrency)
-    for job_dir in job_dirs:
-        results.update(
-            import_job(
-                job_dir,
-                manifest=manifest,
-                iteration_dir=iteration_dir,
-                iteration=options.iteration,
-                runs=options.runs,
-                llm_grader=grader,
-                run_id=run_id,
-                post_grade_commands=options.post_grade_commands,
-                hook_env=hook_env,
-                budget=budget,
-                pricing=options.pricing,
-                remote=remote_pair,
-                grader_concurrency=options.grader_concurrency,
+        remote_pair = None
+        if remote_pre is not None and options.source_repo:
+            remote_pair = (remote_pre, snapshot_remote(options.source_repo))
+        results: dict[str, dict] = {}
+        progress.emit("harbor_import_started", jobs=len(job_dirs), grader_concurrency=options.grader_concurrency)
+        for job_dir in job_dirs:
+            results.update(
+                import_job(
+                    job_dir,
+                    manifest=manifest,
+                    iteration_dir=iteration_dir,
+                    iteration=options.iteration,
+                    runs=options.runs,
+                    llm_grader=grader,
+                    run_id=run_id,
+                    post_grade_commands=options.post_grade_commands,
+                    hook_env=hook_env,
+                    budget=budget,
+                    pricing=options.pricing,
+                    remote=remote_pair,
+                    grader_concurrency=options.grader_concurrency,
+                )
             )
-        )
+    finally:
+        # Harbor stores the raw agent home, session database included. An agent that
+        # prints its environment leaves the key there. Mask it after grading, and also
+        # when a job or the import fails.
+        key_files = (options.grader_key_file,) if options.grader_key_file else ()
+        secret_values = credential_values(key_files)
+        if options.grader_api_key and options.grader_api_key not in secret_values:
+            secret_values.append(options.grader_api_key)
+        redacted_files = redact_tree(jobs_dir, secret_values)
+        if redacted_files:
+            progress.emit("harbor_artifacts_redacted", files=redacted_files)
     progress.emit("harbor_import_finished", trials_imported=len(results))
 
     # A trial that Harbor dropped must show as an error. Otherwise pass^k and

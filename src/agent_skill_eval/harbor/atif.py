@@ -299,7 +299,12 @@ def raw_agent_text(trial_dir: Path, *, limit_bytes: int = 2_000_000) -> str:
     candidates.extend(
         path
         for path in sorted(agent_dir.rglob("*"))
-        if path.is_file() and not path.is_symlink() and path.name not in {"trajectory.json"} and path not in candidates
+        if path.is_file()
+        and not path.is_symlink()
+        and path.name not in {"trajectory.json"}
+        and path not in candidates
+        # OpenCode keeps a git snapshot store here; its hooks and config are not agent output.
+        and not {"snapshot", ".git"} & set(path.relative_to(agent_dir).parts)
     )
     chunks: list[str] = []
     total = 0
