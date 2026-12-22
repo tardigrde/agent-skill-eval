@@ -12,12 +12,15 @@ local artifacts.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 from pathlib import Path
 
 from agent_skill_eval.atomic import write_text_atomic
+
+logger = logging.getLogger(__name__)
 
 REDACTED = "***REDACTED***"
 MIN_SECRET_LENGTH = 12
@@ -123,3 +126,29 @@ def redact_file(path: Path, values: list[str]) -> int:
         except OSError:
             return 0
     return count
+
+
+def redact_tree(root: Path, values: list[str]) -> int:
+    """Mask secrets in every file below root, binaries included; returns files changed.
+
+    The mask has the same byte length as the secret, so binary formats such as
+    the agent's SQLite session database keep their layout. Symlinks are skipped.
+    """
+    needles = [value.encode("utf-8") for value in values if value]
+    if not needles or not root.is_dir():
+        return 0
+    changed = 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+            masked = data
+            for needle in needles:
+                masked = masked.replace(needle, b"*" * len(needle))
+            if masked != data:
+                path.write_bytes(masked)
+                changed += 1
+        except OSError as exc:
+            logger.warning("Could not redact %s: %s", path, exc)
+    return changed

@@ -102,6 +102,8 @@ def detect_skill_invocation(
 
     if agent_type == AgentType.OPENCODE:
         saw_tool_event = False
+        saw_text = False
+        finished = False
         for line in stdout.splitlines():
             try:
                 event = json.loads(strip_terminal_escapes(line))
@@ -111,6 +113,10 @@ def detect_skill_invocation(
                 continue
             raw_part = event.get("part")
             part: dict = raw_part if isinstance(raw_part, dict) else {}
+            if event.get("type") == "text" and part.get("text"):
+                saw_text = True
+            if event.get("type") == "step_finish":
+                finished = part.get("reason") == "stop"
             if event.get("type") not in {"tool_use", "tool"} and part.get("type") not in {"tool", "tool_use"}:
                 continue
             saw_tool_event = True
@@ -132,6 +138,8 @@ def detect_skill_invocation(
                 return True, "opencode read the installed SKILL.md"
         if saw_tool_event:
             return False, "opencode tool events present, but none invoked the skill"
+        if saw_text and finished:
+            return False, "opencode answered and finished without any tool call"
         return None, "opencode log has no structured tool events"
 
     if agent_type == AgentType.CODEX:
